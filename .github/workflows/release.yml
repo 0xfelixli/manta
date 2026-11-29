@@ -1,0 +1,132 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: macos-14
+            arch: arm64
+          - os: macos-13
+            arch: amd64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+
+      - name: Run tests
+        run: go test -count=1 ./...
+
+      - name: Build binary
+        env:
+          CGO_ENABLED: '1'
+          GOOS: darwin
+          GOARCH: ${{ matrix.arch }}
+        run: |
+          SHORT_SHA=$(git rev-parse --short=7 HEAD)
+          BUILD_DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          go build -tags with_gvisor \
+            -ldflags "-s -w -X github.com/0xfelixli/manta/internal/version.Version=${GITHUB_REF_NAME} -X github.com/0xfelixli/manta/internal/version.Commit=${SHORT_SHA} -X github.com/0xfelixli/manta/internal/version.Date=${BUILD_DATE}" \
+            -o manta ./cmd/manta
+          tar -czf "manta-darwin-${{ matrix.arch }}.tar.gz" manta
+          shasum -a 256 "manta-darwin-${{ matrix.arch }}.tar.gz" > "manta-darwin-${{ matrix.arch }}.tar.gz.sha256"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: manta-darwin-${{ matrix.arch }}
+          path: |
+            manta-darwin-${{ matrix.arch }}.tar.gz
+            manta-darwin-${{ matrix.arch }}.tar.gz.sha256
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/manta-darwin-arm64.tar.gz dist/manta-darwin-amd64.tar.gz --clobber
+          else
+            gh release create "$TAG" dist/manta-darwin-arm64.tar.gz dist/manta-darwin-amd64.tar.gz \
+              --title "$TAG" \
+              --generate-notes
+          fi
+
+      - name: Update Homebrew Tap
+        if: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          VERSION="${TAG#v}"
+          SHA_ARM64=$(awk '{print $1}' dist/manta-darwin-arm64.tar.gz.sha256)
+          SHA_AMD64=$(awk '{print $1}' dist/manta-darwin-amd64.tar.gz.sha256)
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/0xfelixli/homebrew-tap.git" tap
+          cat > tap/Formula/manta.rb <<EOF
+          class Manta < Formula
+            desc "Sleek Go CLI, TUI & macOS menu bar proxy manager with embedded mihomo engine"
+            homepage "https://github.com/0xfelixli/manta"
+            version "${VERSION}"
+            license "MIT"
+
+            on_arm do
+              url "https://github.com/0xfelixli/manta/releases/download/${TAG}/manta-darwin-arm64.tar.gz"
+              sha256 "${SHA_ARM64}"
+            end
+
+            on_intel do
+              url "https://github.com/0xfelixli/manta/releases/download/${TAG}/manta-darwin-amd64.tar.gz"
+              sha256 "${SHA_AMD64}"
+            end
+
+            def install
+              bin.install "manta"
+              generate_completions_from_executable(bin/"manta", "completion")
+            end
+
+            def caveats
+              <<~EOS
+                Quick start:
+                  manta init
+                  manta sub add main "https://your-clash-subscription-url"
+                  manta up --tun
+                  manta tui
+
+                After upgrading (to switch running daemon & menu bar to the new version):
+                  manta down && manta up --tun && manta menubar -d
+              EOS
+            end
+
+            test do
+              assert_match "Manta", shell_output("#{bin}/manta --help")
+            end
+          end
+          EOF
+          git -C tap config user.name "github-actions[bot]"
+          git -C tap config user.email "github-actions[bot]@users.noreply.github.com"
+          git -C tap add Formula/manta.rb
+          git -C tap commit -m "manta ${VERSION}"
+          git -C tap push origin main

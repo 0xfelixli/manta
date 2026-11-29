@@ -23,6 +23,7 @@ import (
 	"github.com/0xfelixli/manta/internal/autostart"
 	"github.com/0xfelixli/manta/internal/config"
 	"github.com/0xfelixli/manta/internal/core"
+	"github.com/0xfelixli/manta/internal/diag"
 	"github.com/0xfelixli/manta/internal/sysproxy"
 )
 
@@ -30,6 +31,7 @@ const (
 	maxPrimaryNodes   = 60
 	maxExtraGroups    = 8
 	maxExtraGroupNode = 45
+	maxProfiles       = 12
 	burstSpeedFloor   = 32 * 1024
 )
 
@@ -138,6 +140,11 @@ type extraGroupSlot struct {
 	nodes     []*nodeSlot
 }
 
+type profileSlot struct {
+	item *systray.MenuItem
+	name string
+}
+
 // Run starts the minimalist macOS menu bar status item.
 func Run(cfg *config.AppConfig, mgr *core.Manager, client *api.Client) error {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -208,12 +215,21 @@ func Run(cfg *config.AppConfig, mgr *core.Manager, client *api.Client) error {
 			}
 		}
 
+		mProfilesMenu := systray.AddMenuItem("Profile: -", "Switch Clash subscription profile")
+		profileSlots := make([]*profileSlot, maxProfiles)
+		for i := 0; i < maxProfiles; i++ {
+			it := mProfilesMenu.AddSubMenuItemCheckbox("-", "", false)
+			it.Hide()
+			profileSlots[i] = &profileSlot{item: it}
+		}
+
 		systray.AddSeparator()
 
 		// ── 4. Dashboard & Collapsed Tools Submenu ─────────────────────────
 		mOpenTUI := systray.AddMenuItem("Open Dashboard", "Open manta tui in Terminal")
 
 		mMore := systray.AddMenuItem("More", "")
+		mAutoOptimize := mMore.AddSubMenuItem("⚡ Auto Optimize", "Clear stale conns, align split groups & pick clean AI node")
 		mUpdateSub := mMore.AddSubMenuItem("Update Subscription", "")
 		mFlush := mMore.AddSubMenuItem("Flush DNS & Connections", "")
 		mCopyEnv := mMore.AddSubMenuItem("Copy Shell Proxy Command", "")
@@ -237,6 +253,7 @@ func Run(cfg *config.AppConfig, mgr *core.Manager, client *api.Client) error {
 			sortBySpeed    = cfg.SortBySpeed
 			countryCode    string
 			exitIPStr      string
+			latestExitIP   *api.ExitIPInfo
 			quotaShort     string
 			primaryGroup   string
 			curUp          int64
@@ -387,6 +404,7 @@ func Run(cfg *config.AppConfig, mgr *core.Manager, client *api.Client) error {
 			mu.Lock()
 			countryCode = info.CountryCode
 			exitIPStr = info.IP
+			latestExitIP = info
 			mu.Unlock()
 			updateStatusHeader()
 			updateTitle()
@@ -395,11 +413,17 @@ func Run(cfg *config.AppConfig, mgr *core.Manager, client *api.Client) error {
 		refreshQuota := func() {
 			if mgr != nil {
 				if latestCfg, err := config.Load(mgr.Paths); err == nil {
+					mu.Lock()
 					cfg = latestCfg
+					mu.Unlock()
 				}
 			}
+			mu.Lock()
+			curCfg := cfg
+			mu.Unlock()
+
 			short := ""
-			if meta, ok := cfg.Profiles[cfg.ActiveProfile]; ok && meta.Total > 0 {
+			if meta, ok := curCfg.Profiles[curCfg.ActiveProfile]; ok && meta.Total > 0 {
 				used := float64(meta.Upload+meta.Download) / (1 << 30)
 				tot := float64(meta.Total) / (1 << 30)
 				short = fmt.Sprintf("%.1f / %.0f GB", used, tot)
@@ -408,6 +432,43 @@ func Run(cfg *config.AppConfig, mgr *core.Manager, client *api.Client) error {
 			quotaShort = short
 			mu.Unlock()
 			updateTelemetryLine()
+
+			if len(curCfg.Profiles) == 0 {
+				mProfilesMenu.SetTitle("Profile: (none)")
+				for i := 0; i < maxProfiles; i++ {
+					profileSlots[i].item.Hide()
+				}
+				return
+			}
+			activeLabel := curCfg.ActiveProfile
+			if activeLabel == "" {
+				activeLabel = "(none)"
+			}
+			mProfilesMenu.SetTitle("Profile: " + activeLabel)
+			pNames := make([]string, 0, len(curCfg.Profiles))
+			for name := range curCfg.Profiles {
+				pNames = append(pNames, name)
+			}
+			sort.Strings(pNames)
+			for i := 0; i < maxProfiles; i++ {
+				if i < len(pNames) {
+					name := pNames[i]
+					mu.Lock()
+					profileSlots[i].name = name
+					mu.Unlock()
+					label := cleanMenuText(name)
+					if meta, ok := curCfg.Profiles[name]; ok {
+						if q := meta.QuotaSummary(); q != "" {
+							label = fmt.Sprintf("%s  (%s)", label, q)
+						}
+					}
+					profileSlots[i].item.SetTitle(label)
+					setCheck(profileSlots[i].item, name == curCfg.ActiveProfile)
+					profileSlots[i].item.Show()
+				} else {
+					profileSlots[i].item.Hide()
+				}
+			}
 		}
 
 		refreshState := func() {
@@ -617,6 +678,47 @@ func Run(cfg *config.AppConfig, mgr *core.Manager, client *api.Client) error {
 			}
 		}
 
+		for i := 0; i < maxProfiles; i++ {
+			slot := profileSlots[i]
+			go func(ps *profileSlot) {
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case <-ps.item.ClickedCh:
+						mu.Lock()
+						name := ps.name
+						isTun := tunOn
+						isOnline := online
+						mu.Unlock()
+						if name == "" || mgr == nil {
+							continue
+						}
+						setStatusAppearance("Switching to "+name+"...", 2)
+						latestCfg, err := config.Load(mgr.Paths)
+						if err != nil {
+							continue
+						}
+						if _, ok := latestCfg.Profiles[name]; !ok {
+							continue
+						}
+						latestCfg.ActiveProfile = name
+						latestCfg.TunEnabled = isTun
+						if config.Save(mgr.Paths, latestCfg) == nil && isOnline {
+							if config.BuildRuntimeConfig(mgr.Paths, latestCfg) == nil {
+								if client.ReloadConfig(mgr.Paths.RuntimeFile) == nil {
+									_ = client.CloseAllConnections()
+									_ = client.FlushFakeIP()
+								}
+							}
+						}
+						refreshState()
+						refreshExitIP()
+					}
+				}
+			}(slot)
+		}
+
 		go func() {
 			for {
 				select {
@@ -786,6 +888,61 @@ func Run(cfg *config.AppConfig, mgr *core.Manager, client *api.Client) error {
 					go func() {
 						_ = client.CloseAllConnections()
 						_ = client.FlushFakeIP()
+					}()
+
+				case <-mAutoOptimize.ClickedCh:
+					go func() {
+						mAutoOptimize.SetTitle("⏳ Optimizing...")
+						defer mAutoOptimize.SetTitle("⚡ Auto Optimize")
+
+						liveCfg, err := client.GetConfigs()
+						if err != nil {
+							return
+						}
+						proxies, err := client.GetProxies()
+						if err != nil {
+							return
+						}
+						rules, _ := client.GetRules()
+						var conns []api.ConnectionItem
+						if cs, cErr := client.GetConnections(); cErr == nil && cs != nil {
+							conns = cs.Connections
+						}
+						mu.Lock()
+						exIP := latestExitIP
+						mu.Unlock()
+
+						rep := diag.Analyze(liveCfg.Mode, rules, proxies, conns, exIP)
+						plan := diag.BuildOptimizePlan(rep, proxies)
+
+						changed := false
+						for _, act := range plan.PinActions {
+							if client.SelectProxy(act.Group, act.Node) == nil {
+								changed = true
+							}
+						}
+						for _, act := range plan.AlignActions {
+							if client.SelectProxy(act.Group, act.Node) == nil {
+								changed = true
+							}
+						}
+						if plan.NeedCleanerNode {
+							pName, _, _ := classifyGroups(proxies)
+							if pName != "" {
+								cands := diag.CandidateCleanNodes(pName, proxies, nil)
+								if ranked := diag.RankNodesForAI(client, cands, 8); len(ranked) > 0 {
+									if client.SelectProxy(pName, ranked[0].Node) == nil {
+										changed = true
+									}
+								}
+							}
+						}
+						if plan.CloseConnections || changed {
+							_ = client.CloseAllConnections()
+							_ = client.FlushFakeIP()
+						}
+						refreshState()
+						refreshExitIP()
 					}()
 
 				case <-mUpdateSub.ClickedCh:

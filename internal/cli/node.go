@@ -11,16 +11,19 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/0xfelixli/manta/internal/api"
+	"github.com/0xfelixli/manta/internal/diag"
 )
 
 var (
 	nodeJSON       bool
 	nodeBestRegion string
+	nodeBestFor    string
 )
 
 func init() {
 	nodeCmd.PersistentFlags().BoolVar(&nodeJSON, "json", false, "Output results as structured JSON")
 	nodeBestCmd.Flags().StringVarP(&nodeBestRegion, "region", "r", "", "Filter candidate nodes by region (e.g. JP, SG, US, HK, TW)")
+	nodeBestCmd.Flags().StringVar(&nodeBestFor, "for", "", "Optimize selection for a workload (e.g. ai)")
 	nodeCmd.AddCommand(nodeListCmd, nodeUseCmd, nodeTestCmd, nodeBestCmd)
 	rootCmd.AddCommand(nodeCmd, modeCmd)
 }
@@ -297,7 +300,7 @@ var nodeBestCmd = &cobra.Command{
 			if n == "DIRECT" || n == "REJECT" {
 				continue
 			}
-			if p, exists := proxies[n]; exists && (p.Type == "Selector" || p.Type == "URLTest" || p.Type == "Fallback") {
+			if p, exists := proxies[n]; exists && (p.Type == "Selector" || p.Type == "URLTest" || p.Type == "Fallback" || p.Type == "LoadBalance") {
 				continue
 			}
 			if nodeBestRegion != "" && !matchesRegion(n, nodeBestRegion) {
@@ -307,6 +310,54 @@ var nodeBestCmd = &cobra.Command{
 		}
 		if len(candidates) == 0 {
 			return fmt.Errorf("no candidate nodes matched in group %q (region=%q)", groupName, nodeBestRegion)
+		}
+
+		if strings.EqualFold(strings.TrimSpace(nodeBestFor), "ai") {
+			ranked := diag.RankNodesForAI(client, candidates, 8)
+			if len(ranked) == 0 {
+				return fmt.Errorf("all %d candidate nodes in %q timed out", len(candidates), groupName)
+			}
+			top := ranked[0]
+			if err := client.SelectProxy(groupName, top.Node); err != nil {
+				return err
+			}
+			_ = client.CloseAllConnections()
+			_ = client.FlushFakeIP()
+
+			delayShown := top.AvgAIMs
+			if delayShown == 0 {
+				delayShown = top.BaseDelayMs
+			}
+			if nodeJSON {
+				enc := json.NewEncoder(os.Stdout)
+				enc.SetIndent("", "  ")
+				return enc.Encode(map[string]any{
+					"group":     groupName,
+					"node":      top.Node,
+					"delay_ms":  delayShown,
+					"ai_score":  top.Score,
+					"gemini_ok": top.GeminiOK,
+					"claude_ok": top.ClaudeOK,
+					"openai_ok": top.OpenAIOK,
+					"ranked":    ranked,
+				})
+			}
+			mark := func(ok bool) string {
+				if ok {
+					return cliOnline.Render("✓")
+				}
+				return cliOffline.Render("✗")
+			}
+			fmt.Printf("%s Switched %s → %s (%s • Gemini %s Claude %s OpenAI %s)\n",
+				cliOnline.Render("✓"),
+				cliAccent.Render(groupName),
+				cliVal.Render(top.Node),
+				renderDelayCLI(delayShown),
+				mark(top.GeminiOK),
+				mark(top.ClaudeOK),
+				mark(top.OpenAIOK),
+			)
+			return nil
 		}
 
 		var (

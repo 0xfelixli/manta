@@ -29,7 +29,8 @@ description: >-
 
 ```bash
 manta doctor --json
-manta doctor --deep --json   # Include routing split, dynamic group & 4x exit-IP rotation probe
+manta doctor --deep --json   # Include routing split, 4x IP rotation & Gemini/Claude/OpenAI unlock probe
+manta version --json
 manta status --ip --json
 curl -x http://127.0.0.1:7890 -sS --max-time 8 -o /dev/null -w "HTTP %{http_code} in %{time_total}s\n" https://www.gstatic.com/generate_204
 ```
@@ -54,6 +55,7 @@ Automatically benchmark all nodes in the primary selector group, switch to the l
 
 ```bash
 manta node best --json
+manta node best --for ai --json
 manta node best --region JP --json
 manta node best "🤖AI网站" --region US --json
 ```

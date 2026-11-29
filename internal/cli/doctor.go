@@ -426,6 +426,37 @@ var doctorCmd = &cobra.Command{
 						Detail: fmt.Sprintf("%d/%d fresh connections consistent (%s via %s)", probeRep.Succeeded, probeRep.Samples, ip, probeRep.Endpoint),
 					})
 				}
+
+				aiCtx, aiCancel := context.WithTimeout(context.Background(), 10*time.Second)
+				aiRep := api.ProbeAIUnlock(aiCtx, cfg.MixedPort)
+				aiCancel()
+				aiParts := make([]string, 0, len(aiRep.Results))
+				for _, r := range aiRep.Results {
+					switch r.Status {
+					case "ok":
+						aiParts = append(aiParts, fmt.Sprintf("%s ✓ (%dms)", r.Service, r.LatencyMs))
+					case "captcha":
+						aiParts = append(aiParts, fmt.Sprintf("%s ⚠ CAPTCHA", r.Service))
+					case "blocked":
+						aiParts = append(aiParts, fmt.Sprintf("%s ✗ Blocked", r.Service))
+					default:
+						aiParts = append(aiParts, fmt.Sprintf("%s ✗ %s", r.Service, r.Detail))
+					}
+				}
+				if aiRep.AllAvailable() {
+					checks = append(checks, doctorCheck{
+						Name:   "AI Services Unlock",
+						Status: "ok",
+						Detail: strings.Join(aiParts, " • "),
+					})
+				} else {
+					checks = append(checks, doctorCheck{
+						Name:   "AI Services Unlock",
+						Status: "warn",
+						Detail: strings.Join(aiParts, " • "),
+						Hint:   "Run `manta node best --for ai` or press 'o' in `manta tui` (4 Diagnostics)",
+					})
+				}
 			}
 		}
 

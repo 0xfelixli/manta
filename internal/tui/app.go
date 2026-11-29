@@ -24,6 +24,7 @@ import (
 	"github.com/0xfelixli/manta/internal/core"
 	"github.com/0xfelixli/manta/internal/diag"
 	"github.com/0xfelixli/manta/internal/sysproxy"
+	"github.com/0xfelixli/manta/internal/version"
 )
 
 type tabView int
@@ -115,6 +116,10 @@ type actionResultMsg struct {
 type ipStabilityMsg struct {
 	report *api.ExitStabilityReport
 	err    error
+}
+
+type aiUnlockMsg struct {
+	report *api.AIUnlockReport
 }
 
 type delayResultMsg struct {
@@ -460,6 +465,8 @@ type model struct {
 	diagReport *diag.Report
 	ipProbe    *api.ExitStabilityReport
 	probingIP  bool
+	aiUnlock   *api.AIUnlockReport
+	probingAI  bool
 
 	profileNames      []string
 	profileCursor     int
@@ -627,6 +634,9 @@ func (m *model) refreshDiagnostics() {
 func (m model) diagIssueCount() int {
 	count := m.diagReport.RoutingIssueCount()
 	if m.ipProbe != nil && m.ipProbe.Rotating {
+		count++
+	}
+	if m.aiUnlock.BlockedCount() > 0 {
 		count++
 	}
 	return count
@@ -1221,7 +1231,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case spinner.TickMsg:
-		if m.toastType != toastBusy && !m.busy && !m.checkingIP && !m.probingIP {
+		if m.toastType != toastBusy && !m.busy && !m.checkingIP && !m.probingIP && !m.probingAI {
 			return m, nil
 		}
 		var cmd tea.Cmd
@@ -1386,6 +1396,17 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case aiUnlockMsg:
+		m.probingAI = false
+		m.aiUnlock = msg.report
+		if msg.report == nil {
+			return m, m.setToast(toastWarn, "⚠ AI unlock probe failed")
+		}
+		if msg.report.AllAvailable() {
+			return m, m.setToast(toastSuccess, "✓ AI Unlock: Gemini, Claude, and OpenAI all reachable")
+		}
+		return m, m.setToast(toastWarn, fmt.Sprintf("⚠ AI Unlock: %d service(s) blocked or CAPTCHA", msg.report.BlockedCount()))
+
 	case connsPollMsg:
 		if msg.conns != nil || msg.connsCount == 0 && (m.activeTab == tabDashboard || m.activeTab == tabDiagnostics) {
 			m.conns = msg.conns
@@ -1463,6 +1484,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.refreshIP {
 			m.ipProbe = nil
+			m.aiUnlock = nil
 			m.checkingIP = true
 			cmds = append(cmds, m.fetchExitIPCmd())
 		}
@@ -2226,7 +2248,7 @@ func (m model) renderFooter(w int) string {
 	case tabProfiles:
 		hints = "1-5: Tabs  •  a: Add  •  Enter: Activate  •  u/U: Update/All  •  d: Delete  •  q: Close UI  •  Q: Power Off All"
 	case tabDiagnostics:
-		hints = "1-5: Tabs  •  o: Auto Optimize  •  t: Probe IP 4x  •  f/Enter: Fix  •  r: Re-Scan  •  q: Close UI"
+		hints = "1-5: Tabs  •  o: Auto Optimize  •  a: AI Unlock  •  t: IP 4x  •  f: Fix  •  r: Re-Scan  •  q: Close UI"
 	case tabSettings:
 		hints = "1-5: Tabs  •  Click any setting to toggle & auto-save  •  q: Close UI  •  Q: Power Off All"
 	}
@@ -2343,6 +2365,7 @@ func (m model) renderSettings(totalW, bodyH int) string {
 		kvLine("Mixed Port", fmt.Sprintf("127.0.0.1:%d (HTTP/SOCKS5)", m.cfg.MixedPort), rw),
 		kvLine("Controller", "http://"+m.cfg.Controller, rw),
 		kvLine("Config File", cfgPath, rw),
+		kvLine("Manta", version.Summary(), rw),
 	}
 	if len(rightLines) > cardInnerH {
 		rightLines = rightLines[:cardInnerH]

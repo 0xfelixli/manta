@@ -560,17 +560,195 @@ func (c *Client) SelectProxy(group, node string) error {
 
 // TestDelay measures round-trip latency (ms) for a proxy via a test URL.
 func (c *Client) TestDelay(name, testURL string, timeoutMs int) (int, error) {
+	return c.TestDelayWithExpected(name, testURL, "", timeoutMs)
+}
+
+// TestDelayWithExpected measures round-trip latency (ms) for a proxy and optionally validates HTTP status codes.
+func (c *Client) TestDelayWithExpected(name, testURL, expected string, timeoutMs int) (int, error) {
 	endpoint := fmt.Sprintf(
 		"/proxies/%s/delay?url=%s&timeout=%d",
 		url.PathEscape(name),
 		url.QueryEscape(testURL),
 		timeoutMs,
 	)
+	if expected != "" {
+		endpoint += "&expected=" + url.QueryEscape(expected)
+	}
 	var res delayResp
 	if err := c.doJSON(http.MethodGet, endpoint, nil, &res); err != nil {
 		return 0, err
 	}
 	return res.Delay, nil
+}
+
+// ServiceUnlockResult describes reachability/unlock status for a single AI service through the proxy.
+type ServiceUnlockResult struct {
+	Service   string `json:"service"` // "Gemini", "Claude", "OpenAI"
+	Available bool   `json:"available"`
+	Status    string `json:"status"` // "ok", "captcha", "blocked", "error"
+	HTTPCode  int    `json:"http_code,omitempty"`
+	LatencyMs int    `json:"latency_ms,omitempty"`
+	Detail    string `json:"detail"`
+}
+
+// AIUnlockReport aggregates live unlock probes for Gemini, Claude, and OpenAI.
+type AIUnlockReport struct {
+	Results   []ServiceUnlockResult `json:"results"`
+	CheckedAt time.Time             `json:"checked_at"`
+}
+
+// AllAvailable returns true if all probed AI services are reachable without CAPTCHA or blocking.
+func (r *AIUnlockReport) AllAvailable() bool {
+	if r == nil || len(r.Results) == 0 {
+		return false
+	}
+	for _, item := range r.Results {
+		if !item.Available {
+			return false
+		}
+	}
+	return true
+}
+
+// BlockedCount returns the number of probed AI services that failed or hit CAPTCHA/region block.
+func (r *AIUnlockReport) BlockedCount() int {
+	if r == nil {
+		return 0
+	}
+	n := 0
+	for _, item := range r.Results {
+		if !item.Available {
+			n++
+		}
+	}
+	return n
+}
+
+// ClassifyGeminiResponse interprets an HTTP response from gemini.google.com without following redirects.
+func ClassifyGeminiResponse(statusCode int, location string) (available bool, status, detail string) {
+	loc := strings.ToLower(location)
+	if strings.Contains(loc, "/sorry") || statusCode == http.StatusTooManyRequests {
+		return false, "captcha", "Google CAPTCHA (/sorry)"
+	}
+	if strings.Contains(loc, "unsupported") || statusCode == http.StatusForbidden {
+		return false, "blocked", "Region/IP blocked"
+	}
+	if statusCode >= 200 && statusCode < 400 {
+		return true, "ok", "Reachable"
+	}
+	return false, "error", fmt.Sprintf("HTTP %d", statusCode)
+}
+
+// ClassifyClaudeResponse interprets an HTTP response from api.anthropic.com/v1/messages.
+func ClassifyClaudeResponse(statusCode int) (available bool, status, detail string) {
+	switch statusCode {
+	case http.StatusOK, http.StatusBadRequest, http.StatusUnauthorized, http.StatusMethodNotAllowed:
+		return true, "ok", "API reachable"
+	case http.StatusForbidden:
+		return false, "blocked", "Blocked (403 / CF or region)"
+	case http.StatusTooManyRequests:
+		return true, "ok", "API reachable (rate-limited)"
+	default:
+		return false, "error", fmt.Sprintf("HTTP %d", statusCode)
+	}
+}
+
+// ClassifyOpenAIResponse interprets an HTTP response from api.openai.com/v1/models.
+func ClassifyOpenAIResponse(statusCode int) (available bool, status, detail string) {
+	switch statusCode {
+	case http.StatusOK, http.StatusUnauthorized:
+		return true, "ok", "API reachable"
+	case http.StatusForbidden:
+		return false, "blocked", "Blocked (403 / region)"
+	case http.StatusTooManyRequests:
+		return true, "ok", "API reachable (rate-limited)"
+	default:
+		return false, "error", fmt.Sprintf("HTTP %d", statusCode)
+	}
+}
+
+// ProbeAIUnlock tests live reachability of Gemini, Claude, and OpenAI through the local proxy port.
+func ProbeAIUnlock(ctx context.Context, mixedPort int) *AIUnlockReport {
+	report := &AIUnlockReport{
+		Results:   make([]ServiceUnlockResult, 3),
+		CheckedAt: time.Now(),
+	}
+	proxyURL, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", mixedPort))
+	if err != nil {
+		for i, name := range []string{"Gemini", "Claude", "OpenAI"} {
+			report.Results[i] = ServiceUnlockResult{Service: name, Status: "error", Detail: err.Error()}
+		}
+		return report
+	}
+
+	tr := &http.Transport{
+		Proxy:             http.ProxyURL(proxyURL),
+		DisableKeepAlives: true,
+	}
+	defer tr.CloseIdleConnections()
+
+	httpClient := &http.Client{
+		Timeout:   6 * time.Second,
+		Transport: tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	probes := []struct {
+		service string
+		target  string
+	}{
+		{"Gemini", "https://gemini.google.com/"},
+		{"Claude", "https://api.anthropic.com/v1/messages"},
+		{"OpenAI", "https://api.openai.com/v1/models"},
+	}
+
+	var wg sync.WaitGroup
+	for i, p := range probes {
+		wg.Add(1)
+		go func(idx int, svc, targetURL string) {
+			defer wg.Done()
+			reqCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+			defer cancel()
+			req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
+			if err != nil {
+				report.Results[idx] = ServiceUnlockResult{Service: svc, Status: "error", Detail: err.Error()}
+				return
+			}
+			req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+			start := time.Now()
+			resp, err := httpClient.Do(req)
+			ms := int(time.Since(start).Milliseconds())
+			if err != nil {
+				report.Results[idx] = ServiceUnlockResult{Service: svc, Status: "error", LatencyMs: ms, Detail: err.Error()}
+				return
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+
+			var ok bool
+			var st, detail string
+			switch svc {
+			case "Gemini":
+				ok, st, detail = ClassifyGeminiResponse(resp.StatusCode, resp.Header.Get("Location"))
+			case "Claude":
+				ok, st, detail = ClassifyClaudeResponse(resp.StatusCode)
+			case "OpenAI":
+				ok, st, detail = ClassifyOpenAIResponse(resp.StatusCode)
+			}
+			report.Results[idx] = ServiceUnlockResult{
+				Service:   svc,
+				Available: ok,
+				Status:    st,
+				HTTPCode:  resp.StatusCode,
+				LatencyMs: ms,
+				Detail:    detail,
+			}
+		}(i, p.service, p.target)
+	}
+	wg.Wait()
+	return report
 }
 
 // StreamTraffic subscribes to mihomo's newline-delimited JSON /traffic stream.

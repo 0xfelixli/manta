@@ -146,22 +146,41 @@ func TestDiagnosticsTabRendersIssuesAndRotatingIP(t *testing.T) {
 		Rotating:  true,
 		CheckedAt: time.Now(),
 	}
+	m.aiUnlock = &api.AIUnlockReport{
+		CheckedAt: time.Now(),
+		Results: []api.ServiceUnlockResult{
+			{Service: "Gemini", Available: false, Status: "captcha", Detail: "Google CAPTCHA (/sorry)"},
+			{Service: "Claude", Available: true, Status: "ok", LatencyMs: 140, Detail: "API reachable"},
+			{Service: "OpenAI", Available: true, Status: "ok", LatencyMs: 155, Detail: "API reachable"},
+		},
+	}
 
-	out := m.View()
-	for _, want := range []string{
-		"Auto Optimize",
-		"stale conn(s) from old profile",
-		"Google / Gemini",
-		"Align Groups",
-		"Pin Rule",
-		"URLTest",
-		"Pin Leaf",
-		"Upstream IP rotation detected",
-		"54.238.103.4",
-		"13.115.205.28",
-	} {
-		if !strings.Contains(out, want) {
-			t.Errorf("Diagnostics view missing %q", want)
+	for _, sz := range [][2]int{{80, 24}, {130, 36}} {
+		m.width = sz[0]
+		m.height = sz[1]
+		m.syncSizes()
+		out := m.View()
+		wants := []string{
+			"Auto Optimize",
+			"Check AI",
+			"stale conn(s)",
+			"Google / Gemini",
+			"URLTest",
+			"Pin Leaf",
+			"IP rotation detected",
+			"54.238.103.4",
+			"13.115.205.28",
+			"Gemini",
+			"Claude",
+			"OpenAI",
+		}
+		if sz[0] >= 100 {
+			wants = append(wants, "Align Groups", "Pin Rule")
+		}
+		for _, want := range wants {
+			if !strings.Contains(out, want) {
+				t.Errorf("size %dx%d Diagnostics view missing %q", sz[0], sz[1], want)
+			}
 		}
 	}
 }

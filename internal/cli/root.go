@@ -6,11 +6,13 @@ import (
 	"github.com/0xfelixli/manta/internal/api"
 	"github.com/0xfelixli/manta/internal/config"
 	"github.com/0xfelixli/manta/internal/core"
+	"github.com/0xfelixli/manta/internal/version"
 )
 
 var rootCmd = &cobra.Command{
 	Use:           "manta",
 	Short:         "Manta — a sleek CLI proxy manager powered by mihomo",
+	Version:       version.Summary(),
 	SilenceUsage:  true,
 	SilenceErrors: true,
 }

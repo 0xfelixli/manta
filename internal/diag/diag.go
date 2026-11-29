@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/0xfelixli/manta/internal/api"
 )
@@ -767,4 +768,140 @@ func sliceContains(items []string, target string) bool {
 		}
 	}
 	return false
+}
+
+// NodeAIScore captures a proxy node's latency and per-service AI reachability via mihomo's expected-status delay checks.
+type NodeAIScore struct {
+	Node        string `json:"node"`
+	BaseDelayMs int    `json:"base_delay_ms"`
+	GeminiOK    bool   `json:"gemini_ok"`
+	ClaudeOK    bool   `json:"claude_ok"`
+	OpenAIOK    bool   `json:"openai_ok"`
+	Score       int    `json:"score"`
+	AvgAIMs     int    `json:"avg_ai_ms"`
+}
+
+// CheckNodeAIUnlock screens a single proxy node against Gemini, Claude, and OpenAI without switching active groups.
+func CheckNodeAIUnlock(client *api.Client, node string) NodeAIScore {
+	res := NodeAIScore{Node: node}
+	if client == nil || node == "" {
+		return res
+	}
+
+	var (
+		wg  sync.WaitGroup
+		mu  sync.Mutex
+		sum int
+		cnt int
+	)
+
+	checks := []struct {
+		url      string
+		expected string
+		assign   func(ok bool)
+	}{
+		{"https://gemini.google.com/app", "200/302", func(ok bool) { res.GeminiOK = ok }},
+		{"https://api.anthropic.com/v1/messages", "200/400/401/405", func(ok bool) { res.ClaudeOK = ok }},
+		{"https://api.openai.com/v1/models", "200/401", func(ok bool) { res.OpenAIOK = ok }},
+	}
+
+	for _, chk := range checks {
+		wg.Add(1)
+		go func(u, exp string, set func(bool)) {
+			defer wg.Done()
+			d, err := client.TestDelayWithExpected(node, u, exp, 3500)
+			if err == nil && d > 0 {
+				mu.Lock()
+				set(true)
+				res.Score++
+				sum += d
+				cnt++
+				mu.Unlock()
+			}
+		}(chk.url, chk.expected, chk.assign)
+	}
+	wg.Wait()
+
+	if cnt > 0 {
+		res.AvgAIMs = sum / cnt
+	}
+	return res
+}
+
+// RankNodesForAI benchmarks candidate nodes, takes the fastest maxScreen alive nodes,
+// and ranks them by AI unlock score (descending) then average AI latency (ascending).
+func RankNodesForAI(client *api.Client, candidates []string, maxScreen int) []NodeAIScore {
+	if client == nil || len(candidates) == 0 {
+		return nil
+	}
+	if maxScreen <= 0 {
+		maxScreen = 8
+	}
+
+	type baseRes struct {
+		node string
+		ms   int
+	}
+	var (
+		mu    sync.Mutex
+		wg    sync.WaitGroup
+		alive []baseRes
+	)
+	sem := make(chan struct{}, 8)
+	for _, c := range candidates {
+		wg.Add(1)
+		go func(name string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			ms, err := client.TestDelay(name, "http://www.gstatic.com/generate_204", 2500)
+			if err == nil && ms > 0 && ms < 1500 {
+				mu.Lock()
+				alive = append(alive, baseRes{node: name, ms: ms})
+				mu.Unlock()
+			}
+		}(c)
+	}
+	wg.Wait()
+
+	if len(alive) == 0 {
+		return nil
+	}
+	sort.Slice(alive, func(i, j int) bool {
+		return alive[i].ms < alive[j].ms
+	})
+	if len(alive) > maxScreen {
+		alive = alive[:maxScreen]
+	}
+
+	scored := make([]NodeAIScore, len(alive))
+	var wg2 sync.WaitGroup
+	sem2 := make(chan struct{}, 4)
+	for i, item := range alive {
+		wg2.Add(1)
+		go func(idx int, b baseRes) {
+			defer wg2.Done()
+			sem2 <- struct{}{}
+			defer func() { <-sem2 }()
+			s := CheckNodeAIUnlock(client, b.node)
+			s.BaseDelayMs = b.ms
+			scored[idx] = s
+		}(i, item)
+	}
+	wg2.Wait()
+
+	sort.SliceStable(scored, func(i, j int) bool {
+		if scored[i].Score != scored[j].Score {
+			return scored[i].Score > scored[j].Score
+		}
+		li, lj := scored[i].AvgAIMs, scored[j].AvgAIMs
+		if li == 0 {
+			li = scored[i].BaseDelayMs
+		}
+		if lj == 0 {
+			lj = scored[j].BaseDelayMs
+		}
+		return li < lj
+	})
+	return scored
 }

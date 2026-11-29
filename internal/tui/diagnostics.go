@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -76,7 +75,16 @@ func (m model) handleDiagnosticsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd, bool) {
 			return m, m.setToast(toastWarn, "⚠ Proxy daemon is offline; press 'p' to start"), true
 		}
 		m.busy = true
-		return m, tea.Batch(m.setToast(toastBusy, "⚡ Auto optimizing routing, groups & exit node..."), m.autoOptimizeCmd()), true
+		return m, tea.Batch(m.setToast(toastBusy, "⚡ Auto optimizing routing, groups & AI exit node..."), m.autoOptimizeCmd()), true
+	case "a":
+		if !m.online {
+			return m, m.setToast(toastWarn, "⚠ Proxy daemon is offline; press 'p' to start"), true
+		}
+		if m.probingAI {
+			return m, nil, true
+		}
+		m.probingAI = true
+		return m, tea.Batch(m.setToast(toastBusy, "Checking Gemini, Claude & OpenAI unlock..."), m.probeAIUnlockCmd()), true
 	case "t":
 		if m.probingIP {
 			return m, nil, true
@@ -145,7 +153,16 @@ func (m model) handleDiagnosticsMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			return m, m.setToast(toastWarn, "⚠ Proxy daemon is offline; press 'p' to start")
 		}
 		m.busy = true
-		return m, tea.Batch(m.setToast(toastBusy, "⚡ Auto optimizing routing, groups & exit node..."), m.autoOptimizeCmd())
+		return m, tea.Batch(m.setToast(toastBusy, "⚡ Auto optimizing routing, groups & AI exit node..."), m.autoOptimizeCmd())
+	case zone.Get("diag:ai").InBounds(msg), zone.Get("diag:ai2").InBounds(msg):
+		if !m.online {
+			return m, m.setToast(toastWarn, "⚠ Proxy daemon is offline; press 'p' to start")
+		}
+		if m.probingAI {
+			return m, nil
+		}
+		m.probingAI = true
+		return m, tea.Batch(m.setToast(toastBusy, "Checking Gemini, Claude & OpenAI unlock..."), m.probeAIUnlockCmd())
 	case zone.Get("diag:rescan").InBounds(msg):
 		m.busy = true
 		return m, tea.Batch(m.setToast(toastBusy, "Re-scanning routing & proxy groups..."), m.loadStateCmd())
@@ -198,6 +215,17 @@ func (m model) probeIPStabilityCmd() tea.Cmd {
 		defer cancel()
 		rep, err := api.ProbeExitIPStability(ctx, port, 4)
 		return ipStabilityMsg{report: rep, err: err}
+	}
+}
+
+func (m model) probeAIUnlockCmd() tea.Cmd {
+	port := m.cfg.MixedPort
+	parentCtx := m.ctx
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(parentCtx, 12*time.Second)
+		defer cancel()
+		rep := api.ProbeAIUnlock(ctx, port)
+		return aiUnlockMsg{report: rep}
 	}
 }
 
@@ -294,6 +322,7 @@ func (m model) autoOptimizeCmd() tea.Cmd {
 	online := m.online
 	rep := m.diagReport
 	ipProbe := m.ipProbe
+	aiUnlock := m.aiUnlock
 	proxies := make(map[string]api.ProxyInfo, len(m.proxies))
 	for k, v := range m.proxies {
 		proxies[k] = v
@@ -371,7 +400,7 @@ func (m model) autoOptimizeCmd() tea.Cmd {
 			}
 		}
 
-		if (ipProbe != nil && ipProbe.Rotating) || plan.NeedCleanerNode {
+		if (ipProbe != nil && ipProbe.Rotating) || plan.NeedCleanerNode || aiUnlock.BlockedCount() > 0 {
 			primary := findPrimarySelector(proxies)
 			if primary != "" {
 				var shared []string
@@ -385,19 +414,29 @@ func (m model) autoOptimizeCmd() tea.Cmd {
 					}
 				}
 				cands := diag.CandidateCleanNodes(primary, proxies, shared)
-				if bestNode, bestMs := pickBestCandidateNode(client, cands); bestNode != "" {
-					if err := client.SelectProxy(primary, bestNode); err == nil {
+				ranked := diag.RankNodesForAI(client, cands, 8)
+				if len(ranked) > 0 {
+					top := ranked[0]
+					if err := client.SelectProxy(primary, top.Node); err == nil {
 						for _, sg := range shared {
 							if sg == primary {
 								continue
 							}
-							if sp, ok := proxies[sg]; ok && sliceContainsStr(sp.All, bestNode) {
-								_ = client.SelectProxy(sg, bestNode)
+							if sp, ok := proxies[sg]; ok && sliceContainsStr(sp.All, top.Node) {
+								_ = client.SelectProxy(sg, top.Node)
 							}
 						}
 						switchedNode = true
 						changed = true
-						steps = append(steps, fmt.Sprintf("switched to %s (%dms)", cleanDisplay(bestNode), bestMs))
+						ms := top.AvgAIMs
+						if ms == 0 {
+							ms = top.BaseDelayMs
+						}
+						if top.Score > 0 {
+							steps = append(steps, fmt.Sprintf("switched to %s (%d/3 AI, %dms)", cleanDisplay(top.Node), top.Score, ms))
+						} else {
+							steps = append(steps, fmt.Sprintf("switched to %s (%dms)", cleanDisplay(top.Node), ms))
+						}
 					}
 				}
 			}
@@ -443,43 +482,6 @@ func findPrimarySelector(proxies map[string]api.ProxyInfo) string {
 	return ""
 }
 
-func pickBestCandidateNode(client *api.Client, cands []string) (string, int) {
-	if len(cands) == 0 {
-		return "", 0
-	}
-	type res struct {
-		name string
-		ms   int
-	}
-	results := make(chan res, len(cands))
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 6)
-	for _, c := range cands {
-		wg.Add(1)
-		go func(name string) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			ms, err := client.TestDelay(name, "http://www.gstatic.com/generate_204", 2500)
-			if err == nil && ms > 0 && ms < 1500 {
-				results <- res{name: name, ms: ms}
-			}
-		}(c)
-	}
-	wg.Wait()
-	close(results)
-
-	bestName := ""
-	bestMs := 1_000_000
-	for r := range results {
-		if r.ms < bestMs {
-			bestMs = r.ms
-			bestName = r.name
-		}
-	}
-	return bestName, bestMs
-}
-
 func sliceContainsStr(items []string, target string) bool {
 	for _, it := range items {
 		if it == target {
@@ -490,12 +492,17 @@ func sliceContainsStr(items []string, target string) bool {
 }
 
 func (m model) renderDiagnostics(w, bodyH int) string {
-	probeBtnLabel := "Test IP Stability (4x)"
+	probeBtnLabel := "Test IP 4x"
 	if m.probingIP {
-		probeBtnLabel = m.spin.View() + " Probing 4x..."
+		probeBtnLabel = m.spin.View() + " Probing..."
+	}
+	aiBtnLabel := "Check AI"
+	if m.probingAI {
+		aiBtnLabel = m.spin.View() + " AI..."
 	}
 	leftActions := strings.Join([]string{
 		zone.Mark("diag:optimize", btnAccentStyle.Render("⚡ Auto Optimize")),
+		zone.Mark("diag:ai", btnStyle.Render(aiBtnLabel)),
 		zone.Mark("diag:probe", btnStyle.Render(probeBtnLabel)),
 		zone.Mark("diag:rescan", btnStyle.Render("Re-Scan")),
 		zone.Mark("diag:closeconns", btnStyle.Render("Close Conns")),
@@ -564,7 +571,11 @@ func (m model) renderDiagnostics(w, bodyH int) string {
 		}
 	} else {
 		if m.diagReport.StaleConns > 0 {
-			staleHdr := delayMedStyle.Bold(true).Render(fmt.Sprintf("⚠ %d stale conn(s) from old profile", m.diagReport.StaleConns))
+			staleLabel := fmt.Sprintf("⚠ %d stale conn(s) from old profile", m.diagReport.StaleConns)
+			if lw < 48 {
+				staleLabel = fmt.Sprintf("⚠ %d stale conn(s)", m.diagReport.StaleConns)
+			}
+			staleHdr := delayMedStyle.Bold(true).Render(staleLabel)
 			splitLines = append(splitLines, joinLeftRight(staleHdr, zone.Mark("diag:closeconns2", miniBtnStyle.Render("Clear Stale")), lw))
 			for idx, sample := range m.diagReport.StaleConnSamples {
 				if idx >= 2 {
@@ -580,12 +591,18 @@ func (m model) renderDiagnostics(w, bodyH int) string {
 				prefix = exitLabelStyle.Render("▸ ")
 			}
 			hdrLeft := prefix + delayBadStyle.Bold(true).Render("⚠ "+iss.Family)
+			alignLbl := "Align Groups"
+			ruleLbl := "Pin Rule"
+			if lw < 46 {
+				alignLbl = "Align"
+				ruleLbl = "Rule"
+			}
 			var btns []string
 			if iss.AlignTargetNode != "" && len(iss.AlignGroups) > 0 {
-				btns = append(btns, zone.Mark(fmt.Sprintf("diag:align:%d", i), miniBtnStyle.Render("Align Groups")))
+				btns = append(btns, zone.Mark(fmt.Sprintf("diag:align:%d", i), miniBtnStyle.Render(alignLbl)))
 			}
 			if len(iss.SuggestedRules) > 0 {
-				btns = append(btns, zone.Mark(fmt.Sprintf("diag:rule:%d", i), miniBtnStyle.Render("Pin Rule")))
+				btns = append(btns, zone.Mark(fmt.Sprintf("diag:rule:%d", i), miniBtnStyle.Render(ruleLbl)))
 			}
 			splitLines = append(splitLines, joinLeftRight(hdrLeft, strings.Join(btns, " "), lw))
 			for _, r := range iss.Routes {
@@ -664,12 +681,12 @@ func (m model) renderDiagnostics(w, bodyH int) string {
 
 	leftCol := lipgloss.JoinVertical(lipgloss.Left, cardSplit, cardDyn)
 
-	// Card 3: Exit IP Stability & ISP Risk
+	// Card 3: Exit IP Stability, ISP Risk & AI Unlock
 	rw := rightW - 2
-	probeTitle := "3. Exit IP Stability & Risk"
-	probeSub := "Upstream Rotation"
-	if rw < 46 {
-		probeTitle = "3. Exit IP Stability"
+	probeTitle := "3. Exit IP & AI Unlock"
+	probeSub := "Stability & Services"
+	if rw < 42 {
+		probeTitle = "3. Exit & AI Unlock"
 		probeSub = ""
 	}
 	probeLines := []string{
@@ -694,21 +711,26 @@ func (m model) renderDiagnostics(w, bodyH int) string {
 		probeLines = append(probeLines, kvLine("Current IP", dimStyle.Render("(press 'i' to check)"), rw))
 	}
 
-	probeLines = append(probeLines, "", dimStyle.Render(strings.Repeat("─", rw)))
+	probeLines = append(probeLines, dimStyle.Render(strings.Repeat("─", rw)))
 	if m.probingIP {
 		probeLines = append(probeLines,
 			toastBusyStyle.Render(m.spin.View()+" Probing 4 non-keepalive connections..."),
 			dimStyle.Render("Testing whether upstream rotates exit IPs."),
 		)
 	} else if m.ipProbe != nil {
-		probeLines = append(probeLines, kvLine("Endpoint", m.ipProbe.Endpoint, rw))
-		probeLines = append(probeLines, kvLine("Samples", fmt.Sprintf("%d / %d succeeded", m.ipProbe.Succeeded, m.ipProbe.Samples), rw))
+		probeLines = append(probeLines, kvLine("Samples", fmt.Sprintf("%d/%d ok (%s)", m.ipProbe.Succeeded, m.ipProbe.Samples, m.ipProbe.Endpoint), rw))
 		if m.ipProbe.Rotating {
+			rotTitle := "⚠ Upstream IP rotation detected!"
+			if rw < 36 {
+				rotTitle = "⚠ IP rotation detected!"
+			}
+			obsLine := kvLine("Observed", strings.Join(m.ipProbe.UniqueIPs, " ≠ "), rw)
+			if rw < 38 {
+				obsLine = ansi.Truncate(strings.Join(m.ipProbe.UniqueIPs, " ≠ "), rw, "…")
+			}
 			probeLines = append(probeLines,
-				delayBadStyle.Bold(true).Render("⚠ Upstream IP rotation detected!"),
-				kvLine("Observed", strings.Join(m.ipProbe.UniqueIPs, " ≠ "), rw),
-				dimStyle.Render("Same node exits via multiple IPs upstream."),
-				dimStyle.Render("Switch to a single-exit node in 2 Proxies."),
+				delayBadStyle.Bold(true).Render(rotTitle),
+				obsLine,
 			)
 		} else {
 			ip := "-"
@@ -716,17 +738,37 @@ func (m model) renderDiagnostics(w, bodyH int) string {
 				ip = m.ipProbe.UniqueIPs[0]
 			}
 			probeLines = append(probeLines,
-				activeMarkStyle.Bold(true).Render("✓ Stable single upstream exit"),
-				kvLine("Observed", ip, rw),
-				dimStyle.Render("Checked at "+m.ipProbe.CheckedAt.Format("15:04:05")),
+				activeMarkStyle.Bold(true).Render("✓ Stable single upstream exit ("+ip+")"),
 			)
 		}
 	} else {
 		probeLines = append(probeLines,
-			dimStyle.Render("Tests 4 fresh connections (Keep-Alive off)"),
-			dimStyle.Render("to detect upstream multi-exit IP rotation."),
-			"",
-			zone.Mark("diag:probe2", btnAccentStyle.Render("Run 4x Stability Probe (t)")),
+			dimStyle.Render("4x non-keepalive probe checks upstream IP rotation."),
+			zone.Mark("diag:probe2", miniBtnStyle.Render("Run 4x IP Probe (t)")),
+		)
+	}
+
+	probeLines = append(probeLines, dimStyle.Render(strings.Repeat("─", rw)))
+	if m.probingAI {
+		probeLines = append(probeLines, toastBusyStyle.Render(m.spin.View()+" Checking Gemini, Claude & OpenAI..."))
+	} else if m.aiUnlock != nil {
+		probeLines = append(probeLines, joinLeftRight(cardTitleStyle.Render("AI Services Unlock"), dimStyle.Render(m.aiUnlock.CheckedAt.Format("15:04:05")), rw))
+		for _, res := range m.aiUnlock.Results {
+			var badge string
+			switch res.Status {
+			case "ok":
+				badge = activeMarkStyle.Render(fmt.Sprintf("✓ %s (%dms)", res.Detail, res.LatencyMs))
+			case "captcha":
+				badge = delayMedStyle.Render("⚠ " + res.Detail)
+			default:
+				badge = delayBadStyle.Render("✗ " + res.Detail)
+			}
+			probeLines = append(probeLines, kvLine(res.Service, badge, rw))
+		}
+	} else {
+		probeLines = append(probeLines,
+			joinLeftRight(cardTitleStyle.Render("AI Services Unlock"), zone.Mark("diag:ai2", miniBtnStyle.Render("Check AI (a)")), rw),
+			dimStyle.Render("Tests Gemini (/sorry), Claude & OpenAI reachability."),
 		)
 	}
 

@@ -1,10 +1,20 @@
 package diag
 
 import (
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/0xfelixli/manta/internal/api"
 )
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
 
 func TestCheckSplitRouting_GoogleGemini(t *testing.T) {
 	proxies := map[string]api.ProxyInfo{
@@ -240,6 +250,50 @@ func TestBuildOptimizePlanAndCandidateCleanNodes(t *testing.T) {
 	plan := BuildOptimizePlan(rep, proxies)
 	if !plan.CloseConnections || !plan.NeedCleanerNode {
 		t.Fatalf("expected CloseConnections and NeedCleanerNode true, got %+v", plan)
+	}
+}
+
+func TestRankNodesForAI_PrefersUnlockedOverFasterBlocked(t *testing.T) {
+	client := api.NewClient("http://controller.local", "")
+	client.HTTP = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			node, _ := url.PathUnescape(strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/proxies/"), "/delay"))
+			testURL := r.URL.Query().Get("url")
+			if strings.Contains(testURL, "gstatic") {
+				body := `{"delay":120}`
+				if node == "FastBlocked" {
+					body = `{"delay":45}`
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(body)),
+					Header:     make(http.Header),
+				}, nil
+			}
+			if node == "FastBlocked" {
+				return &http.Response{
+					StatusCode: http.StatusServiceUnavailable,
+					Body:       io.NopCloser(strings.NewReader(`{"message":"unexpected status"}`)),
+					Header:     make(http.Header),
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"delay":180}`)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+
+	ranked := RankNodesForAI(client, []string{"FastBlocked", "CleanUnlocked"}, 8)
+	if len(ranked) != 2 {
+		t.Fatalf("expected 2 ranked nodes, got %+v", ranked)
+	}
+	if ranked[0].Node != "CleanUnlocked" || ranked[0].Score != 3 {
+		t.Fatalf("expected CleanUnlocked (score=3) ranked first, got %+v", ranked)
+	}
+	if ranked[1].Node != "FastBlocked" || ranked[1].Score != 0 {
+		t.Fatalf("expected FastBlocked (score=0) ranked second, got %+v", ranked)
 	}
 }
 
