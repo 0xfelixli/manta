@@ -1462,6 +1462,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, tea.ClearScreen, m.loadStateCmd())
 		}
 		if msg.refreshIP {
+			m.ipProbe = nil
 			m.checkingIP = true
 			cmds = append(cmds, m.fetchExitIPCmd())
 		}
@@ -2225,7 +2226,7 @@ func (m model) renderFooter(w int) string {
 	case tabProfiles:
 		hints = "1-5: Tabs  •  a: Add  •  Enter: Activate  •  u/U: Update/All  •  d: Delete  •  q: Close UI  •  Q: Power Off All"
 	case tabDiagnostics:
-		hints = "1-5: Tabs  •  t: Probe IP 4x  •  f/Enter: Align/Pin Fix  •  R: Pin Rule  •  r: Re-Scan  •  q: Close UI"
+		hints = "1-5: Tabs  •  o: Auto Optimize  •  t: Probe IP 4x  •  f/Enter: Fix  •  r: Re-Scan  •  q: Close UI"
 	case tabSettings:
 		hints = "1-5: Tabs  •  Click any setting to toggle & auto-save  •  q: Close UI  •  Q: Power Off All"
 	}

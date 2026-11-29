@@ -62,20 +62,25 @@ type IPRiskInfo struct {
 	Note       string `json:"note"`
 }
 
-// Report aggregates passive routing and proxy-group diagnostics.
+// Report aggregates passive routing, stale connection, and proxy-group diagnostics.
 type Report struct {
-	Mode          string              `json:"mode"`
-	SplitIssues   []SplitRoutingIssue `json:"split_issues,omitempty"`
-	DynamicIssues []DynamicGroupIssue `json:"dynamic_issues,omitempty"`
-	IPRisk        *IPRiskInfo         `json:"ip_risk,omitempty"`
+	Mode             string              `json:"mode"`
+	StaleConns       int                 `json:"stale_conns,omitempty"`
+	StaleConnSamples []string            `json:"stale_conn_samples,omitempty"`
+	SplitIssues      []SplitRoutingIssue `json:"split_issues,omitempty"`
+	DynamicIssues    []DynamicGroupIssue `json:"dynamic_issues,omitempty"`
+	IPRisk           *IPRiskInfo         `json:"ip_risk,omitempty"`
 }
 
-// RoutingIssueCount returns the count of high/warn routing and dynamic-group issues.
+// RoutingIssueCount returns the count of actionable routing, stale-connection, and dynamic-group issues.
 func (r *Report) RoutingIssueCount() int {
 	if r == nil {
 		return 0
 	}
 	count := 0
+	if r.StaleConns > 0 {
+		count++
+	}
 	for _, s := range r.SplitIssues {
 		if s.Severity == SeverityHigh || s.Severity == SeverityWarn {
 			count++
@@ -89,9 +94,25 @@ func (r *Report) RoutingIssueCount() int {
 	return count
 }
 
-// TotalWarnings returns RoutingIssueCount (and counts high/warn findings).
+// TotalWarnings returns RoutingIssueCount.
 func (r *Report) TotalWarnings() int {
 	return r.RoutingIssueCount()
+}
+
+// SelectAction describes a single Selector group -> node switch.
+type SelectAction struct {
+	Group  string
+	Node   string
+	Reason string
+}
+
+// OptimizePlan summarizes automated remediation steps derived from a diagnostic Report.
+type OptimizePlan struct {
+	CloseConnections bool
+	PinActions       []SelectAction
+	AlignActions     []SelectAction
+	RuleActions      []string
+	NeedCleanerNode  bool
 }
 
 type domainFamily struct {
@@ -126,14 +147,59 @@ var builtinFamilies = []domainFamily{
 	},
 }
 
-// Analyze runs all passive routing, group stability, and IP risk checks.
+// Analyze runs all passive routing, stale connection, group stability, and IP risk checks.
 func Analyze(mode string, rules []api.RuleItem, proxies map[string]api.ProxyInfo, conns []api.ConnectionItem, exitIP *api.ExitIPInfo) *Report {
+	staleCount, staleSamples := CheckStaleConnections(proxies, conns)
 	return &Report{
-		Mode:          mode,
-		SplitIssues:   CheckSplitRouting(mode, rules, proxies, conns),
-		DynamicIssues: CheckGroupStability(proxies),
-		IPRisk:        ClassifyIPRisk(exitIP),
+		Mode:             mode,
+		StaleConns:       staleCount,
+		StaleConnSamples: staleSamples,
+		SplitIssues:      CheckSplitRouting(mode, rules, proxies, conns),
+		DynamicIssues:    CheckGroupStability(mode, rules, proxies),
+		IPRisk:           ClassifyIPRisk(exitIP),
 	}
+}
+
+func isBuiltinTarget(name string) bool {
+	switch strings.ToUpper(strings.TrimSpace(name)) {
+	case "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL":
+		return true
+	}
+	return false
+}
+
+func targetExistsInProxies(name string, proxies map[string]api.ProxyInfo) bool {
+	if isBuiltinTarget(name) {
+		return true
+	}
+	_, ok := proxies[name]
+	return ok
+}
+
+// CheckStaleConnections detects active connections referencing groups or nodes missing from the current profile.
+func CheckStaleConnections(proxies map[string]api.ProxyInfo, conns []api.ConnectionItem) (count int, samples []string) {
+	if len(proxies) == 0 {
+		return 0, nil
+	}
+	for _, c := range conns {
+		if len(c.Chains) == 0 {
+			continue
+		}
+		leaf := c.Chains[0]
+		top := c.Chains[len(c.Chains)-1]
+		if targetExistsInProxies(top, proxies) && targetExistsInProxies(leaf, proxies) {
+			continue
+		}
+		count++
+		if len(samples) < 3 {
+			host := c.Metadata.Host
+			if host == "" {
+				host = c.Target()
+			}
+			samples = append(samples, fmt.Sprintf("%s (%s -> %s)", host, top, leaf))
+		}
+	}
+	return count, samples
 }
 
 // ResolveProxyChain walks a proxy or group name down its active Now pointers to the final leaf node.
@@ -194,16 +260,45 @@ func severityRank(s Severity) int {
 	}
 }
 
-// CheckGroupStability inspects all proxy groups for direct or nested LoadBalance, URLTest, or Fallback groups.
-func CheckGroupStability(proxies map[string]api.ProxyInfo) []DynamicGroupIssue {
+// CheckGroupStability inspects active proxy groups on routing paths for direct or nested LoadBalance, URLTest, or Fallback groups.
+func CheckGroupStability(mode string, rules []api.RuleItem, proxies map[string]api.ProxyInfo) []DynamicGroupIssue {
+	if strings.EqualFold(mode, "direct") {
+		return nil
+	}
+
+	referenced := make(map[string]bool)
+	for _, r := range rules {
+		if r.Proxy != "" {
+			referenced[r.Proxy] = true
+		}
+	}
+	hasRules := len(rules) > 0
+	isGlobalMode := strings.EqualFold(mode, "global")
+
 	var issues []DynamicGroupIssue
 	for name, top := range proxies {
-		if name == "GLOBAL" {
-			continue
+		if isGlobalMode {
+			if name != "GLOBAL" {
+				continue
+			}
+		} else {
+			if name == "GLOBAL" {
+				continue
+			}
+			switch {
+			case top.Type == "Selector":
+				if hasRules && !referenced[name] {
+					continue
+				}
+			case isDynamicGroupType(top.Type):
+				if !hasRules || !referenced[name] {
+					continue
+				}
+			default:
+				continue
+			}
 		}
-		if top.Type != "Selector" && !isDynamicGroupType(top.Type) {
-			continue
-		}
+
 		chain, leaf := ResolveProxyChain(name, proxies)
 		var dynName, dynType string
 		for _, hop := range chain {
@@ -378,7 +473,7 @@ func CheckSplitRouting(mode string, rules []api.RuleItem, proxies map[string]api
 			})
 		}
 
-		// Overlay active connections (mihomo Chains is [leaf, ..., topGroup]).
+		// Overlay active connections belonging to the current profile (ignore stale conns from old profiles).
 		for _, c := range conns {
 			host := strings.ToLower(strings.TrimSpace(c.Metadata.Host))
 			if !hostMatchesFamily(host, fam) || len(c.Chains) == 0 {
@@ -390,6 +485,9 @@ func CheckSplitRouting(mode string, rules []api.RuleItem, proxies map[string]api
 			}
 			topGroup := chain[0]
 			leaf := chain[len(chain)-1]
+			if len(proxies) > 0 && (!targetExistsInProxies(topGroup, proxies) || !targetExistsInProxies(leaf, proxies)) {
+				continue
+			}
 			addRoute(DomainRoute{
 				Domain:   host,
 				Rule:     c.Rule,
@@ -420,7 +518,7 @@ func CheckSplitRouting(mode string, rules []api.RuleItem, proxies map[string]api
 		}
 
 		alignGroups, alignNode := computeAlignAction(fam, routes, proxies)
-		suggestedRules := computeSuggestedRules(fam, routes)
+		suggestedRules := computeSuggestedRules(fam, routes, proxies)
 		summary := fmt.Sprintf("%s domains exit via %d different nodes (%s)", fam.Name, len(distinctLeaves), strings.Join(distinctLeaves, " ≠ "))
 
 		issues = append(issues, SplitRoutingIssue{
@@ -454,7 +552,6 @@ func computeAlignAction(fam domainFamily, routes []DomainRoute, proxies map[stri
 		return nil, ""
 	}
 
-	// Prefer the leaf currently used by the family's primary AI/app host.
 	var candidates []string
 	for _, r := range routes {
 		if strings.EqualFold(r.Domain, fam.PrimaryHost) && r.LeafNode != "" {
@@ -483,19 +580,28 @@ func computeAlignAction(fam domainFamily, routes []DomainRoute, proxies map[stri
 	return nil, ""
 }
 
-func computeSuggestedRules(fam domainFamily, routes []DomainRoute) []string {
+func computeSuggestedRules(fam domainFamily, routes []DomainRoute, proxies map[string]api.ProxyInfo) []string {
+	validGroup := func(g string) bool {
+		if g == "" || strings.EqualFold(g, "DIRECT") || strings.EqualFold(g, "REJECT") {
+			return false
+		}
+		if len(proxies) > 0 {
+			_, ok := proxies[g]
+			return ok
+		}
+		return true
+	}
+
 	targetGroup := ""
 	for _, r := range routes {
-		if strings.EqualFold(r.Domain, fam.PrimaryHost) {
-			if r.TopGroup != "" && !strings.EqualFold(r.TopGroup, "DIRECT") && !strings.EqualFold(r.TopGroup, "REJECT") {
-				targetGroup = r.TopGroup
-			}
+		if strings.EqualFold(r.Domain, fam.PrimaryHost) && validGroup(r.TopGroup) {
+			targetGroup = r.TopGroup
 			break
 		}
 	}
 	if targetGroup == "" {
 		for _, r := range routes {
-			if r.TopGroup != "" && !strings.EqualFold(r.TopGroup, "DIRECT") && !strings.EqualFold(r.TopGroup, "REJECT") {
+			if validGroup(r.TopGroup) {
 				targetGroup = r.TopGroup
 				break
 			}
@@ -507,6 +613,99 @@ func computeSuggestedRules(fam domainFamily, routes []DomainRoute) []string {
 	out := make([]string, 0, len(fam.UnifyDomains))
 	for _, dom := range fam.UnifyDomains {
 		out = append(out, fmt.Sprintf("DOMAIN-SUFFIX,%s,%s", dom, targetGroup))
+	}
+	return out
+}
+
+// BuildOptimizePlan builds an ordered remediation plan from passive diagnostic findings.
+func BuildOptimizePlan(rep *Report, proxies map[string]api.ProxyInfo) OptimizePlan {
+	var plan OptimizePlan
+	if rep == nil {
+		return plan
+	}
+	for _, d := range rep.DynamicIssues {
+		if d.CanPin {
+			plan.PinActions = append(plan.PinActions, SelectAction{
+				Group:  d.TopGroup,
+				Node:   d.LeafNode,
+				Reason: d.DynamicType,
+			})
+		}
+	}
+	for _, s := range rep.SplitIssues {
+		if s.AlignTargetNode != "" && len(s.AlignGroups) > 0 {
+			for _, g := range s.AlignGroups {
+				if p, ok := proxies[g]; ok && p.Now == s.AlignTargetNode {
+					continue
+				}
+				plan.AlignActions = append(plan.AlignActions, SelectAction{
+					Group:  g,
+					Node:   s.AlignTargetNode,
+					Reason: s.Family,
+				})
+			}
+		} else if len(s.SuggestedRules) > 0 {
+			plan.RuleActions = append(plan.RuleActions, s.SuggestedRules...)
+		}
+	}
+	plan.CloseConnections = rep.StaleConns > 0 || len(plan.PinActions) > 0 || len(plan.AlignActions) > 0 || len(plan.RuleActions) > 0
+	plan.NeedCleanerNode = rep.IPRisk != nil && rep.IPRisk.Datacenter
+	return plan
+}
+
+// CandidateCleanNodes returns up to 12 concrete non-cloud leaf nodes in primaryGroup (preferring nodes shared across sharedGroups).
+func CandidateCleanNodes(primaryGroup string, proxies map[string]api.ProxyInfo, sharedGroups []string) []string {
+	g, ok := proxies[primaryGroup]
+	if !ok || len(g.All) == 0 {
+		return nil
+	}
+
+	isInfoOrCloud := func(name string) bool {
+		if isBuiltinTarget(name) {
+			return true
+		}
+		if p, exists := proxies[name]; exists && len(p.All) > 0 {
+			return true
+		}
+		lower := strings.ToLower(name)
+		for _, kw := range []string{
+			"剩余", "到期", "套餐", "官网", "重置", "流量", "网址", "邀请", "过期",
+			"自动", "均衡", "故障", "url-test", "fallback", "loadbalance",
+			"aws", "amazon", "azure", "gcp", "oracle", "digitalocean", "vultr",
+		} {
+			if strings.Contains(lower, kw) {
+				return true
+			}
+		}
+		return false
+	}
+
+	var shared, fallback []string
+	for _, name := range g.All {
+		if name == g.Now || isInfoOrCloud(name) {
+			continue
+		}
+		inAllShared := len(sharedGroups) > 0
+		for _, sg := range sharedGroups {
+			sp, ok := proxies[sg]
+			if !ok || !sliceContains(sp.All, name) {
+				inAllShared = false
+				break
+			}
+		}
+		if inAllShared {
+			shared = append(shared, name)
+		} else {
+			fallback = append(fallback, name)
+		}
+	}
+
+	out := shared
+	if len(out) == 0 {
+		out = fallback
+	}
+	if len(out) > 12 {
+		out = out[:12]
 	}
 	return out
 }

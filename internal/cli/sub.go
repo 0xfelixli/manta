@@ -138,6 +138,8 @@ var subUseCmd = &cobra.Command{
 			if err := client.ReloadConfig(paths.RuntimeFile); err != nil {
 				return fmt.Errorf("hot-reload failed: %w", err)
 			}
+			_ = client.CloseAllConnections()
+			_ = client.FlushFakeIP()
 			fmt.Printf("%s Hot-reloaded running daemon with profile %q\n", cliOnline.Render("✓"), name)
 		}
 		return nil

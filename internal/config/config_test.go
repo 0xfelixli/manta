@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 func TestValidateProfileName(t *testing.T) {
@@ -75,5 +77,73 @@ func TestDeleteProfile(t *testing.T) {
 	}
 	if err := DeleteProfile(paths, cfg, "missing"); err == nil {
 		t.Fatalf("expected error deleting nonexistent profile")
+	}
+}
+
+func TestBuildRuntimeConfig_FiltersInvalidCustomRuleTargets(t *testing.T) {
+	dir := t.TempDir()
+	paths := Paths{
+		RootDir:     dir,
+		ConfigFile:  filepath.Join(dir, "config.yaml"),
+		ProfilesDir: filepath.Join(dir, "profiles"),
+		RuntimeFile: filepath.Join(dir, "runtime.yaml"),
+	}
+	if err := paths.EnsureDirs(); err != nil {
+		t.Fatal(err)
+	}
+
+	profileYAML := `
+proxies:
+  - name: JP-01
+    type: direct
+proxy-groups:
+  - name: "🤖AI网站"
+    type: select
+    proxies:
+      - JP-01
+rules:
+  - MATCH,🤖AI网站
+`
+	if err := os.WriteFile(paths.ProfilePath("newsub"), []byte(profileYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := DefaultConfig()
+	cfg.ActiveProfile = "newsub"
+	cfg.CustomRules = []string{
+		"DOMAIN-SUFFIX,google.com,Google", // missing in newsub -> must be skipped
+		"DOMAIN-SUFFIX,openai.com,🤖AI网站",
+		"DOMAIN-SUFFIX,local.dev,DIRECT,no-resolve",
+	}
+
+	if err := BuildRuntimeConfig(paths, cfg); err != nil {
+		t.Fatalf("BuildRuntimeConfig failed: %v", err)
+	}
+	raw, err := os.ReadFile(paths.RuntimeFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed struct {
+		Rules []string `yaml:"rules"`
+	}
+	if err := yaml.Unmarshal(raw, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	hasRule := func(want string) bool {
+		for _, r := range parsed.Rules {
+			if r == want {
+				return true
+			}
+		}
+		return false
+	}
+	if hasRule("DOMAIN-SUFFIX,google.com,Google") {
+		t.Fatalf("expected invalid rule targeting missing group Google to be filtered out: %v", parsed.Rules)
+	}
+	if !hasRule("DOMAIN-SUFFIX,openai.com,🤖AI网站") {
+		t.Fatalf("expected valid rule targeting 🤖AI网站 to be kept: %v", parsed.Rules)
+	}
+	if !hasRule("DOMAIN-SUFFIX,local.dev,DIRECT,no-resolve") {
+		t.Fatalf("expected builtin DIRECT rule with no-resolve to be kept: %v", parsed.Rules)
 	}
 }

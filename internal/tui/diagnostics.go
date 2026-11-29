@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -70,6 +71,12 @@ func (m model) handleDiagnosticsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd, bool) {
 			m.diagCursor++
 		}
 		return m, nil, true
+	case "o":
+		if !m.online {
+			return m, m.setToast(toastWarn, "⚠ Proxy daemon is offline; press 'p' to start"), true
+		}
+		m.busy = true
+		return m, tea.Batch(m.setToast(toastBusy, "⚡ Auto optimizing routing, groups & exit node..."), m.autoOptimizeCmd()), true
 	case "t":
 		if m.probingIP {
 			return m, nil, true
@@ -133,6 +140,12 @@ func (m model) handleDiagnosticsMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	switch {
+	case zone.Get("diag:optimize").InBounds(msg):
+		if !m.online {
+			return m, m.setToast(toastWarn, "⚠ Proxy daemon is offline; press 'p' to start")
+		}
+		m.busy = true
+		return m, tea.Batch(m.setToast(toastBusy, "⚡ Auto optimizing routing, groups & exit node..."), m.autoOptimizeCmd())
 	case zone.Get("diag:rescan").InBounds(msg):
 		m.busy = true
 		return m, tea.Batch(m.setToast(toastBusy, "Re-scanning routing & proxy groups..."), m.loadStateCmd())
@@ -142,7 +155,7 @@ func (m model) handleDiagnosticsMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		}
 		m.probingIP = true
 		return m, tea.Batch(m.setToast(toastBusy, "Probing exit IP across 4 fresh connections..."), m.probeIPStabilityCmd())
-	case zone.Get("diag:closeconns").InBounds(msg):
+	case zone.Get("diag:closeconns").InBounds(msg), zone.Get("diag:closeconns2").InBounds(msg):
 		m.busy = true
 		return m, tea.Batch(m.setToast(toastBusy, "Closing active connections & flushing DNS..."), m.closeAllConnsCmd())
 	}
@@ -275,14 +288,216 @@ func (m model) addCustomRulesCmd(newRules []string) tea.Cmd {
 	}
 }
 
+func (m model) autoOptimizeCmd() tea.Cmd {
+	client := m.client
+	mgr := m.mgr
+	online := m.online
+	rep := m.diagReport
+	ipProbe := m.ipProbe
+	proxies := make(map[string]api.ProxyInfo, len(m.proxies))
+	for k, v := range m.proxies {
+		proxies[k] = v
+	}
+	cfgSnap := cloneAppConfig(m.cfg, m.tunOn)
+
+	return func() tea.Msg {
+		if !online {
+			return actionResultMsg{err: fmt.Errorf("proxy daemon is offline; press 'p' to start")}
+		}
+
+		plan := diag.BuildOptimizePlan(rep, proxies)
+		var steps []string
+		changed := false
+		switchedNode := false
+		var updatedRules []string
+
+		if len(plan.PinActions) > 0 {
+			pinned := 0
+			for _, act := range plan.PinActions {
+				if err := client.SelectProxy(act.Group, act.Node); err == nil {
+					pinned++
+					if p, ok := proxies[act.Group]; ok {
+						p.Now = act.Node
+						proxies[act.Group] = p
+					}
+				}
+			}
+			if pinned > 0 {
+				changed = true
+				steps = append(steps, fmt.Sprintf("pinned %d dynamic group(s)", pinned))
+			}
+		}
+
+		if len(plan.AlignActions) > 0 {
+			aligned := 0
+			for _, act := range plan.AlignActions {
+				if err := client.SelectProxy(act.Group, act.Node); err == nil {
+					aligned++
+					if p, ok := proxies[act.Group]; ok {
+						p.Now = act.Node
+						proxies[act.Group] = p
+					}
+				}
+			}
+			if aligned > 0 {
+				changed = true
+				steps = append(steps, fmt.Sprintf("aligned %d split group(s)", aligned))
+			}
+		}
+
+		if len(plan.RuleActions) > 0 && mgr != nil {
+			existing := make(map[string]bool, len(cfgSnap.CustomRules))
+			for _, r := range cfgSnap.CustomRules {
+				existing[r] = true
+			}
+			var prepended []string
+			for _, r := range plan.RuleActions {
+				if !existing[r] {
+					prepended = append(prepended, r)
+					existing[r] = true
+				}
+			}
+			if len(prepended) > 0 {
+				cfgSnap.CustomRules = append(prepended, cfgSnap.CustomRules...)
+				if err := config.Save(mgr.Paths, cfgSnap); err == nil {
+					if err := config.BuildRuntimeConfig(mgr.Paths, cfgSnap); err == nil {
+						if err := client.ReloadConfig(mgr.Paths.RuntimeFile); err == nil {
+							updatedRules = cfgSnap.CustomRules
+							changed = true
+							steps = append(steps, fmt.Sprintf("added %d rule(s)", len(prepended)))
+						}
+					}
+				}
+			}
+		}
+
+		if (ipProbe != nil && ipProbe.Rotating) || plan.NeedCleanerNode {
+			primary := findPrimarySelector(proxies)
+			if primary != "" {
+				var shared []string
+				if rep != nil {
+					for _, s := range rep.SplitIssues {
+						for _, r := range s.Routes {
+							if p, ok := proxies[r.TopGroup]; ok && p.Type == "Selector" {
+								shared = append(shared, r.TopGroup)
+							}
+						}
+					}
+				}
+				cands := diag.CandidateCleanNodes(primary, proxies, shared)
+				if bestNode, bestMs := pickBestCandidateNode(client, cands); bestNode != "" {
+					if err := client.SelectProxy(primary, bestNode); err == nil {
+						for _, sg := range shared {
+							if sg == primary {
+								continue
+							}
+							if sp, ok := proxies[sg]; ok && sliceContainsStr(sp.All, bestNode) {
+								_ = client.SelectProxy(sg, bestNode)
+							}
+						}
+						switchedNode = true
+						changed = true
+						steps = append(steps, fmt.Sprintf("switched to %s (%dms)", cleanDisplay(bestNode), bestMs))
+					}
+				}
+			}
+		}
+
+		if plan.CloseConnections || changed {
+			_ = client.CloseAllConnections()
+			_ = client.FlushFakeIP()
+			if rep != nil && rep.StaleConns > 0 {
+				steps = append([]string{fmt.Sprintf("cleared %d stale conn(s)", rep.StaleConns)}, steps...)
+			}
+		}
+
+		if len(steps) == 0 {
+			return actionResultMsg{
+				status: "✓ Already optimal — no routing or group issues found",
+				kind:   toastSuccess,
+				reload: true,
+			}
+		}
+		return actionResultMsg{
+			status:         "⚡ Optimized: " + strings.Join(steps, " • "),
+			kind:           toastSuccess,
+			reload:         true,
+			refreshIP:      switchedNode || changed,
+			setCustomRules: updatedRules,
+		}
+	}
+}
+
+func findPrimarySelector(proxies map[string]api.ProxyInfo) string {
+	for name, p := range proxies {
+		if p.Type == "Selector" && name != "GLOBAL" &&
+			(strings.Contains(name, "节点选择") || strings.EqualFold(name, "PROXY") || strings.EqualFold(name, "Proxy")) {
+			return name
+		}
+	}
+	for name, p := range proxies {
+		if p.Type == "Selector" && name != "GLOBAL" {
+			return name
+		}
+	}
+	return ""
+}
+
+func pickBestCandidateNode(client *api.Client, cands []string) (string, int) {
+	if len(cands) == 0 {
+		return "", 0
+	}
+	type res struct {
+		name string
+		ms   int
+	}
+	results := make(chan res, len(cands))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 6)
+	for _, c := range cands {
+		wg.Add(1)
+		go func(name string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			ms, err := client.TestDelay(name, "http://www.gstatic.com/generate_204", 2500)
+			if err == nil && ms > 0 && ms < 1500 {
+				results <- res{name: name, ms: ms}
+			}
+		}(c)
+	}
+	wg.Wait()
+	close(results)
+
+	bestName := ""
+	bestMs := 1_000_000
+	for r := range results {
+		if r.ms < bestMs {
+			bestMs = r.ms
+			bestName = r.name
+		}
+	}
+	return bestName, bestMs
+}
+
+func sliceContainsStr(items []string, target string) bool {
+	for _, it := range items {
+		if it == target {
+			return true
+		}
+	}
+	return false
+}
+
 func (m model) renderDiagnostics(w, bodyH int) string {
 	probeBtnLabel := "Test IP Stability (4x)"
 	if m.probingIP {
 		probeBtnLabel = m.spin.View() + " Probing 4x..."
 	}
 	leftActions := strings.Join([]string{
+		zone.Mark("diag:optimize", btnAccentStyle.Render("⚡ Auto Optimize")),
+		zone.Mark("diag:probe", btnStyle.Render(probeBtnLabel)),
 		zone.Mark("diag:rescan", btnStyle.Render("Re-Scan")),
-		zone.Mark("diag:probe", btnAccentStyle.Render(probeBtnLabel)),
 		zone.Mark("diag:closeconns", btnStyle.Render("Close Conns")),
 	}, "  ")
 
@@ -341,13 +556,23 @@ func (m model) renderDiagnostics(w, bodyH int) string {
 	}
 	if !m.online {
 		splitLines = append(splitLines, dimStyle.Render("Start proxy daemon ('p') to inspect active routing rules."))
-	} else if m.diagReport == nil || len(m.diagReport.SplitIssues) == 0 {
+	} else if m.diagReport == nil || (len(m.diagReport.SplitIssues) == 0 && m.diagReport.StaleConns == 0) {
 		if strings.EqualFold(m.mode, "global") || strings.EqualFold(m.mode, "direct") {
 			splitLines = append(splitLines, activeMarkStyle.Render(fmt.Sprintf("✓ Mode is %s — all domains share one outbound", strings.ToUpper(m.mode))))
 		} else {
 			splitLines = append(splitLines, activeMarkStyle.Render("✓ No split-exit routing detected across AI/Google domains"))
 		}
 	} else {
+		if m.diagReport.StaleConns > 0 {
+			staleHdr := delayMedStyle.Bold(true).Render(fmt.Sprintf("⚠ %d stale conn(s) from old profile", m.diagReport.StaleConns))
+			splitLines = append(splitLines, joinLeftRight(staleHdr, zone.Mark("diag:closeconns2", miniBtnStyle.Render("Clear Stale")), lw))
+			for idx, sample := range m.diagReport.StaleConnSamples {
+				if idx >= 2 {
+					break
+				}
+				splitLines = append(splitLines, ansi.Truncate("  "+dimStyle.Render(sample), lw, "…"))
+			}
+		}
 		for i, iss := range m.diagReport.SplitIssues {
 			isSel := selectedTarget.kind == diagActAlign && selectedTarget.splitIdx == i
 			prefix := "  "

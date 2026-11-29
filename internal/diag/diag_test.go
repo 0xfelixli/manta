@@ -124,6 +124,13 @@ func TestCheckGroupStability_NestedAndCycleSafe(t *testing.T) {
 			Now:  "",
 			All:  []string{"Node1", "Node2"},
 		},
+		// Unused standalone helper group in the profile (not referenced by any rule or Selector)
+		"[JP]日本节点": {
+			Name: "[JP]日本节点",
+			Type: "URLTest",
+			Now:  "Node2",
+			All:  []string{"Node2"},
+		},
 		// Cycle guard test
 		"LoopA": {Name: "LoopA", Type: "Selector", Now: "LoopB", All: []string{"LoopB"}},
 		"LoopB": {Name: "LoopB", Type: "Selector", Now: "LoopA", All: []string{"LoopA"}},
@@ -131,9 +138,14 @@ func TestCheckGroupStability_NestedAndCycleSafe(t *testing.T) {
 		"Node2": {Name: "Node2", Type: "VMess"},
 	}
 
-	issues := CheckGroupStability(proxies)
-	if len(issues) < 4 {
-		t.Fatalf("expected at least 4 dynamic group issues, got %+v", issues)
+	rules := []api.RuleItem{
+		{Type: "DomainSuffix", Payload: "openai.com", Proxy: "🤖AI网站"},
+		{Type: "Match", Payload: "", Proxy: "🚀节点选择"},
+	}
+
+	issues := CheckGroupStability("rule", rules, proxies)
+	if len(issues) != 2 {
+		t.Fatalf("expected exactly 2 active dynamic group issues (ignoring unused [JP]日本节点), got %+v", issues)
 	}
 	if issues[0].Severity != SeverityHigh {
 		t.Fatalf("expected LoadBalance high severity sorted first, got %+v", issues[0])
@@ -141,6 +153,9 @@ func TestCheckGroupStability_NestedAndCycleSafe(t *testing.T) {
 
 	var foundAI, foundMain bool
 	for _, iss := range issues {
+		if iss.TopGroup == "[JP]日本节点" {
+			t.Fatalf("unused helper group [JP]日本节点 should not be flagged")
+		}
 		if iss.TopGroup == "🤖AI网站" {
 			foundAI = true
 			if !iss.CanPin || iss.LeafNode != "Node1" || iss.DynamicType != "URLTest" {
@@ -156,6 +171,75 @@ func TestCheckGroupStability_NestedAndCycleSafe(t *testing.T) {
 	}
 	if !foundAI || !foundMain {
 		t.Fatalf("expected both AI and main selector issues, got %+v", issues)
+	}
+}
+
+func TestStaleConnectionsExcludedFromSplitRouting(t *testing.T) {
+	proxies := map[string]api.ProxyInfo{
+		"🚀节点选择": {
+			Name: "🚀节点选择",
+			Type: "Selector",
+			Now:  "[JP]AWS日本04",
+			All:  []string{"[JP]AWS日本04", "[SG]新加坡02"},
+		},
+		"[JP]AWS日本04": {Name: "[JP]AWS日本04", Type: "Trojan"},
+		"[SG]新加坡02":   {Name: "[SG]新加坡02", Type: "Trojan"},
+	}
+	rules := []api.RuleItem{
+		{Type: "Match", Payload: "", Proxy: "🚀节点选择"},
+	}
+	// Stale connection from a previous profile ("Google" group and "KR-N-3" node no longer exist)
+	stale := api.ConnectionItem{
+		Rule:   "DomainSuffix(google.com)",
+		Chains: []string{"KR-N-3", "Google"},
+	}
+	stale.Metadata.Host = "gemini.google.com"
+
+	rep := Analyze("rule", rules, proxies, []api.ConnectionItem{stale}, nil)
+	if rep.StaleConns != 1 {
+		t.Fatalf("expected StaleConns=1, got %d", rep.StaleConns)
+	}
+	if len(rep.SplitIssues) != 0 {
+		t.Fatalf("stale connection should not create SplitIssues pointing to old profile group, got %+v", rep.SplitIssues)
+	}
+	plan := BuildOptimizePlan(rep, proxies)
+	if !plan.CloseConnections {
+		t.Fatalf("expected OptimizePlan.CloseConnections=true when stale conns exist")
+	}
+}
+
+func TestBuildOptimizePlanAndCandidateCleanNodes(t *testing.T) {
+	proxies := map[string]api.ProxyInfo{
+		"🚀节点选择": {
+			Name: "🚀节点选择",
+			Type: "Selector",
+			Now:  "[JP]AWS日本04",
+			All: []string{
+				"♻️自动选择",
+				"剩余流量：88GB",
+				"[JP]AWS日本04",
+				"[SG]新加坡专线02",
+				"[TW]台湾原生01",
+			},
+		},
+		"♻️自动选择":     {Name: "♻️自动选择", Type: "URLTest", Now: "[TW]台湾原生01", All: []string{"[TW]台湾原生01"}},
+		"[JP]AWS日本04": {Name: "[JP]AWS日本04", Type: "Trojan"},
+		"[SG]新加坡专线02": {Name: "[SG]新加坡专线02", Type: "Trojan"},
+		"[TW]台湾原生01":  {Name: "[TW]台湾原生01", Type: "Trojan"},
+	}
+
+	cands := CandidateCleanNodes("🚀节点选择", proxies, nil)
+	if len(cands) != 2 || cands[0] != "[SG]新加坡专线02" || cands[1] != "[TW]台湾原生01" {
+		t.Fatalf("unexpected clean node candidates: %v", cands)
+	}
+
+	rep := &Report{
+		StaleConns: 2,
+		IPRisk:     ClassifyIPRisk(&api.ExitIPInfo{IP: "54.250.20.68", ISP: "Amazon.com, Inc."}),
+	}
+	plan := BuildOptimizePlan(rep, proxies)
+	if !plan.CloseConnections || !plan.NeedCleanerNode {
+		t.Fatalf("expected CloseConnections and NeedCleanerNode true, got %+v", plan)
 	}
 }
 

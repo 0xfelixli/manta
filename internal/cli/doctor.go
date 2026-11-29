@@ -287,11 +287,68 @@ var doctorCmd = &cobra.Command{
 			}
 			if pErr == nil {
 				rep := diag.Analyze(liveCfg.Mode, rules, proxies, conns, exitInfo)
+				plan := diag.BuildOptimizePlan(rep, proxies)
+
+				pinnedOK := false
+				alignedOK := false
+				staleCleared := false
+				if doctorFix {
+					if len(plan.PinActions) > 0 {
+						allOK := true
+						for _, act := range plan.PinActions {
+							if err := client.SelectProxy(act.Group, act.Node); err != nil {
+								allOK = false
+							}
+						}
+						pinnedOK = allOK
+					}
+					if len(plan.AlignActions) > 0 {
+						allOK := true
+						for _, act := range plan.AlignActions {
+							if err := client.SelectProxy(act.Group, act.Node); err != nil {
+								allOK = false
+							}
+						}
+						alignedOK = allOK
+					}
+					if plan.CloseConnections {
+						if err := client.CloseAllConnections(); err == nil {
+							_ = client.FlushFakeIP()
+							staleCleared = true
+						}
+					}
+				}
+
+				if rep.StaleConns > 0 {
+					if staleCleared {
+						checks = append(checks, doctorCheck{
+							Name:   "Stale Connections",
+							Status: "ok",
+							Detail: fmt.Sprintf("cleared %d stale connection(s) from previous profile", rep.StaleConns),
+							Fixed:  true,
+						})
+					} else {
+						checks = append(checks, doctorCheck{
+							Name:   "Stale Connections",
+							Status: "warn",
+							Detail: fmt.Sprintf("%d stale conn(s) from previous profile (%s)", rep.StaleConns, strings.Join(rep.StaleConnSamples, ", ")),
+							Hint:   "Run `manta conn close-all` or `manta doctor --fix`",
+						})
+					}
+				}
+
 				if len(rep.SplitIssues) == 0 {
 					checks = append(checks, doctorCheck{
 						Name:   "Routing Consistency",
 						Status: "ok",
 						Detail: "Session-affinity domains (Google/Gemini, OpenAI, Claude) share consistent exits",
+					})
+				} else if alignedOK {
+					checks = append(checks, doctorCheck{
+						Name:   "Routing Consistency",
+						Status: "ok",
+						Detail: fmt.Sprintf("aligned %d group switch(es) to eliminate split-exit routing", len(plan.AlignActions)),
+						Fixed:  true,
 					})
 				} else {
 					parts := make([]string, 0, len(rep.SplitIssues))
@@ -302,7 +359,7 @@ var doctorCmd = &cobra.Command{
 						Name:   "Routing Consistency",
 						Status: "warn",
 						Detail: strings.Join(parts, "; "),
-						Hint:   "Align groups in `manta tui` (4 Diagnostics) or add a custom rule with `manta rule add`",
+						Hint:   "Run `manta doctor --fix` or optimize in `manta tui` (4 Diagnostics)",
 					})
 				}
 
@@ -318,6 +375,13 @@ var doctorCmd = &cobra.Command{
 						Status: "ok",
 						Detail: "Active proxy chains do not use LoadBalance or URLTest auto-switching",
 					})
+				} else if pinnedOK {
+					checks = append(checks, doctorCheck{
+						Name:   "Proxy Group Stability",
+						Status: "ok",
+						Detail: fmt.Sprintf("pinned %d dynamic group(s) to fixed leaf nodes", len(plan.PinActions)),
+						Fixed:  true,
+					})
 				} else {
 					parts := make([]string, 0, len(dynWarns))
 					for _, d := range dynWarns {
@@ -327,7 +391,7 @@ var doctorCmd = &cobra.Command{
 						Name:   "Proxy Group Stability",
 						Status: "warn",
 						Detail: fmt.Sprintf("Auto-switching groups active: %s", strings.Join(parts, ", ")),
-						Hint:   "Pin a fixed node in `manta tui` (4 Diagnostics) to prevent mid-session IP drift",
+						Hint:   "Run `manta doctor --fix` or pin fixed nodes in `manta tui` (4 Diagnostics)",
 					})
 				}
 			}

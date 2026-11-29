@@ -107,7 +107,9 @@ func TestDiagnosticsTabRendersIssuesAndRotatingIP(t *testing.T) {
 		ISP:         "Amazon.com, Inc.",
 	}
 	m.diagReport = &diag.Report{
-		Mode: "rule",
+		Mode:             "rule",
+		StaleConns:       2,
+		StaleConnSamples: []string{"gemini.google.com (Google -> KR-N-3)"},
 		SplitIssues: []diag.SplitRoutingIssue{
 			{
 				Family:   "Google / Gemini",
@@ -147,6 +149,8 @@ func TestDiagnosticsTabRendersIssuesAndRotatingIP(t *testing.T) {
 
 	out := m.View()
 	for _, want := range []string{
+		"Auto Optimize",
+		"stale conn(s) from old profile",
 		"Google / Gemini",
 		"Align Groups",
 		"Pin Rule",

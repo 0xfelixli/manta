@@ -411,10 +411,15 @@ func BuildRuntimeConfig(p Paths, cfg *AppConfig) error {
 	}
 	doc["profile"] = profileMap
 
-	// Prepend user custom override rules ahead of subscription rules.
+	// Prepend user custom override rules whose targets exist in the active profile.
 	if len(cfg.CustomRules) > 0 {
+		validTargets := collectValidRuleTargets(doc)
 		mergedRules := make([]any, 0, len(cfg.CustomRules))
 		for _, r := range cfg.CustomRules {
+			target := extractRuleTarget(r)
+			if target == "" || !isValidRuleTarget(target, validTargets) {
+				continue
+			}
 			mergedRules = append(mergedRules, r)
 		}
 		if existing, ok := doc["rules"].([]any); ok {
@@ -536,4 +541,56 @@ func hasProcessRules(rulesAny any) bool {
 		}
 	}
 	return false
+}
+
+func extractRuleTarget(rule string) string {
+	parts := strings.Split(rule, ",")
+	if len(parts) < 2 {
+		return ""
+	}
+	for i := len(parts) - 1; i >= 1; i-- {
+		tok := strings.TrimSpace(parts[i])
+		if tok == "" {
+			continue
+		}
+		lower := strings.ToLower(tok)
+		if lower == "no-resolve" || lower == "src" {
+			continue
+		}
+		return tok
+	}
+	return ""
+}
+
+func collectValidRuleTargets(doc map[string]any) map[string]bool {
+	targets := make(map[string]bool)
+	addNames := func(raw any) {
+		switch items := raw.(type) {
+		case []any:
+			for _, it := range items {
+				if m, ok := it.(map[string]any); ok {
+					if name, ok := m["name"].(string); ok && strings.TrimSpace(name) != "" {
+						targets[strings.TrimSpace(name)] = true
+					}
+				}
+			}
+		case []map[string]any:
+			for _, m := range items {
+				if name, ok := m["name"].(string); ok && strings.TrimSpace(name) != "" {
+					targets[strings.TrimSpace(name)] = true
+				}
+			}
+		}
+	}
+	addNames(doc["proxy-groups"])
+	addNames(doc["proxies"])
+	return targets
+}
+
+func isValidRuleTarget(target string, profileTargets map[string]bool) bool {
+	switch strings.ToUpper(strings.TrimSpace(target)) {
+	case "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL":
+		return true
+	}
+	return profileTargets[strings.TrimSpace(target)]
 }
