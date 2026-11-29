@@ -9,8 +9,12 @@ import (
 	"github.com/0xfelixli/manta/internal/config"
 )
 
+var subViaProxy bool
+
 func init() {
-	subCmd.AddCommand(subAddCmd, subListCmd, subUseCmd, subUpdateCmd)
+	subAddCmd.Flags().BoolVar(&subViaProxy, "proxy", false, "Fetch subscription via manta's local proxy port")
+	subUpdateCmd.Flags().BoolVar(&subViaProxy, "proxy", false, "Fetch subscription via manta's local proxy port")
+	subCmd.AddCommand(subAddCmd, subListCmd, subUseCmd, subUpdateCmd, subRmCmd)
 	rootCmd.AddCommand(subCmd)
 }
 
@@ -29,8 +33,12 @@ var subAddCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
+		proxyPort := 0
+		if subViaProxy {
+			proxyPort = cfg.MixedPort
+		}
 		fmt.Printf("Fetching profile %q...\n", name)
-		meta, err := config.FetchProfile(paths, name, subURL)
+		meta, err := config.FetchProfileWithProxy(paths, name, subURL, proxyPort)
 		if err != nil {
 			return err
 		}
@@ -158,7 +166,11 @@ var subUpdateCmd = &cobra.Command{
 			return fmt.Errorf("profile %q has no subscription URL", name)
 		}
 		fmt.Printf("Updating profile %q...\n", name)
-		newMeta, err := config.FetchProfile(paths, name, meta.URL)
+		proxyPort := 0
+		if subViaProxy {
+			proxyPort = cfg.MixedPort
+		}
+		newMeta, err := config.FetchProfileWithProxy(paths, name, meta.URL, proxyPort)
 		if err != nil {
 			return err
 		}
@@ -179,6 +191,39 @@ var subUpdateCmd = &cobra.Command{
 			if running, _ := mgr.IsRunning(); running {
 				if err := config.BuildRuntimeConfig(paths, cfg); err == nil {
 					_ = client.ReloadConfig(paths.RuntimeFile)
+				}
+			}
+		}
+		return nil
+	},
+}
+
+var subRmCmd = &cobra.Command{
+	Use:               "rm <name>",
+	Short:             "Delete a saved subscription profile",
+	Args:              cobra.ExactArgs(1),
+	ValidArgsFunction: completeProfileNames,
+	RunE: func(cmd *cobra.Command, args []string) error {
+		name := args[0]
+		paths, cfg, mgr, client, err := loadContext()
+		if err != nil {
+			return err
+		}
+		wasActive := cfg.ActiveProfile == name
+		if running, _ := mgr.IsRunning(); running {
+			if live, err := client.GetConfigs(); err == nil && live.Tun.Enable {
+				cfg.TunEnabled = true
+			}
+		}
+		if err := config.DeleteProfile(paths, cfg, name); err != nil {
+			return err
+		}
+		fmt.Printf("%s Deleted profile %q (active: %s)\n", cliOnline.Render("✓"), name, emptyOr(cfg.ActiveProfile, "none"))
+		if wasActive {
+			if running, _ := mgr.IsRunning(); running {
+				if err := config.BuildRuntimeConfig(paths, cfg); err == nil {
+					_ = client.ReloadConfig(paths.RuntimeFile)
+					fmt.Println(cliMuted.Render("  Hot-reloaded running daemon"))
 				}
 			}
 		}

@@ -12,6 +12,7 @@ import (
 
 	"github.com/charmbracelet/bubbles/list"
 	"github.com/charmbracelet/bubbles/spinner"
+	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
@@ -21,6 +22,7 @@ import (
 	"github.com/0xfelixli/manta/internal/autostart"
 	"github.com/0xfelixli/manta/internal/config"
 	"github.com/0xfelixli/manta/internal/core"
+	"github.com/0xfelixli/manta/internal/diag"
 	"github.com/0xfelixli/manta/internal/sysproxy"
 )
 
@@ -29,6 +31,8 @@ type tabView int
 const (
 	tabDashboard tabView = iota
 	tabProxies
+	tabProfiles
+	tabDiagnostics
 	tabSettings
 )
 
@@ -58,6 +62,7 @@ type stateLoadedMsg struct {
 	tunOn      bool
 	tunStack   string
 	proxies    map[string]api.ProxyInfo
+	rules      []api.RuleItem
 	sysProxyOn bool
 	conns      []api.ConnectionItem
 	connsCount int
@@ -88,13 +93,28 @@ type trafficSampleMsg struct {
 	ch     <-chan api.TrafficSample
 }
 
+type profileUpsert struct {
+	Name string
+	Meta config.ProfileMeta
+}
+
 type actionResultMsg struct {
-	status     string
-	kind       toastKind
-	err        error
-	reload     bool
-	refreshIP  bool
-	sysProxyOn *bool
+	status           string
+	kind             toastKind
+	err              error
+	reload           bool
+	refreshIP        bool
+	sysProxyOn       *bool
+	setActiveProfile *string
+	upsertProfile    *profileUpsert
+	upsertProfiles   map[string]config.ProfileMeta
+	deleteProfile    string
+	setCustomRules   []string
+}
+
+type ipStabilityMsg struct {
+	report *api.ExitStabilityReport
+	err    error
 }
 
 type delayResultMsg struct {
@@ -293,10 +313,11 @@ var (
 
 // List items
 type groupItem struct {
-	name  string
-	kind  string
-	now   string
-	count int
+	name    string
+	kind    string
+	now     string
+	count   int
+	warnTag string
 }
 
 func (g groupItem) FilterValue() string { return g.name }
@@ -326,10 +347,19 @@ func (d groupDelegate) Render(w io.Writer, m list.Model, index int, item list.It
 		width = 20
 	}
 	rightTag := fmt.Sprintf("%d", g.count)
-	if g.kind != "Selector" {
+	tagStyle := dimStyle
+	switch {
+	case g.kind == "LoadBalance":
+		rightTag = fmt.Sprintf("LB! %d", g.count)
+		tagStyle = delayBadStyle
+	case g.kind != "Selector":
 		rightTag = fmt.Sprintf("auto %d", g.count)
+		tagStyle = delayMedStyle
+	case g.warnTag != "":
+		rightTag = fmt.Sprintf("%s %d", g.warnTag, g.count)
+		tagStyle = delayMedStyle
 	}
-	nameMax := width - len(rightTag) - 4
+	nameMax := width - lipgloss.Width(rightTag) - 4
 	if nameMax < 6 {
 		nameMax = 6
 	}
@@ -344,7 +374,7 @@ func (d groupDelegate) Render(w io.Writer, m list.Model, index int, item list.It
 			line = selectedRowInactiveStyle.Render(plain)
 		}
 	} else {
-		line = joinLeftRight(rowTextStyle.Render("  "+name), dimStyle.Render(rightTag), width)
+		line = joinLeftRight(rowTextStyle.Render("  "+name), tagStyle.Render(rightTag), width)
 	}
 	fmt.Fprint(w, zone.Mark(fmt.Sprintf("group:%d", index), line))
 }
@@ -424,8 +454,24 @@ type model struct {
 	exitIPErr  string
 	checkingIP bool
 
-	proxies map[string]api.ProxyInfo
-	delays  map[string]int
+	proxies    map[string]api.ProxyInfo
+	delays     map[string]int
+	rules      []api.RuleItem
+	diagReport *diag.Report
+	ipProbe    *api.ExitStabilityReport
+	probingIP  bool
+
+	profileNames      []string
+	profileCursor     int
+	profileAddOpen    bool
+	profileNameInput  textinput.Model
+	profileURLInput   textinput.Model
+	profileFormFocus  int
+	profileUseProxy   bool
+	profileAutoUse    bool
+	profileConfirmDel string
+
+	diagCursor int
 
 	focus         pane
 	groupsFocused *bool
@@ -464,53 +510,81 @@ func Run(cfg *config.AppConfig, mgr *core.Manager, client *api.Client) error {
 	zone.NewGlobal()
 	defer zone.Close()
 
+	m := newModel(cfg, mgr, client)
+	defer m.cancel()
+
+	p := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseCellMotion())
+	_, err := p.Run()
+	return err
+}
+
+func newModel(cfg *config.AppConfig, mgr *core.Manager, client *api.Client) model {
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 
 	gf, nf := true, false
 	sp := spinner.New()
 	sp.Spinner = spinner.Dot
 	sp.Style = speedDownStyle
 
+	if cfg.Profiles == nil {
+		cfg.Profiles = make(map[string]config.ProfileMeta)
+	}
+
 	initialTab := tabDashboard
 	switch strings.ToLower(cfg.StartupTab) {
 	case "proxies":
 		initialTab = tabProxies
+	case "profiles":
+		initialTab = tabProfiles
+	case "diagnostics":
+		initialTab = tabDiagnostics
+	case "settings":
+		initialTab = tabSettings
 	case "last":
-		if strings.EqualFold(cfg.LastTab, "proxies") {
+		switch strings.ToLower(cfg.LastTab) {
+		case "proxies":
 			initialTab = tabProxies
+		case "profiles":
+			initialTab = tabProfiles
+		case "diagnostics":
+			initialTab = tabDiagnostics
+		case "settings":
+			initialTab = tabSettings
 		}
 	default:
 		// default "dashboard"
 	}
 
-	m := model{
-		cfg:           cfg,
-		mgr:           mgr,
-		client:        client,
-		ctx:           ctx,
-		cancel:        cancel,
-		activeTab:     initialTab,
-		sortByFast:    cfg.SortBySpeed,
-		autostartOn:   autostart.IsEnabled(),
-		proxies:       make(map[string]api.ProxyInfo),
-		delays:        make(map[string]int),
-		downHist:      make([]int64, 0, 32),
-		focus:         paneGroups,
-		groupsFocused: &gf,
-		nodesFocused:  &nf,
-		groupList:     newStyledList("Proxy Groups", groupDelegate{focused: &gf}),
-		nodeList:      newStyledList("Nodes", nodeDelegate{focused: &nf}),
-		spin:          sp,
-		busy:          true,
-		checkingIP:    true,
-		toastText:     "Connecting to mihomo...",
-		toastType:     toastBusy,
-	}
+	nameIn, urlIn := newProfileInputs()
 
-	p := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseCellMotion())
-	_, err := p.Run()
-	return err
+	m := model{
+		cfg:              cfg,
+		mgr:              mgr,
+		client:           client,
+		ctx:              ctx,
+		cancel:           cancel,
+		activeTab:        initialTab,
+		sortByFast:       cfg.SortBySpeed,
+		autostartOn:      autostart.IsEnabled(),
+		proxies:          make(map[string]api.ProxyInfo),
+		delays:           make(map[string]int),
+		downHist:         make([]int64, 0, 32),
+		profileNameInput: nameIn,
+		profileURLInput:  urlIn,
+		profileAutoUse:   true,
+		focus:            paneGroups,
+		groupsFocused:    &gf,
+		nodesFocused:     &nf,
+		groupList:        newStyledList("Proxy Groups", groupDelegate{focused: &gf}),
+		nodeList:         newStyledList("Nodes", nodeDelegate{focused: &nf}),
+		spin:             sp,
+		busy:             true,
+		checkingIP:       true,
+		toastText:        "Connecting to mihomo...",
+		toastType:        toastBusy,
+	}
+	m.syncProfileNames()
+	return m
 }
 
 func (m *model) savePrefs() {
@@ -518,10 +592,17 @@ func (m *model) savePrefs() {
 		return
 	}
 	m.cfg.SortBySpeed = m.sortByFast
-	if m.activeTab == tabProxies {
-		m.cfg.LastTab = "proxies"
-	} else if m.activeTab == tabDashboard {
+	switch m.activeTab {
+	case tabDashboard:
 		m.cfg.LastTab = "dashboard"
+	case tabProxies:
+		m.cfg.LastTab = "proxies"
+	case tabProfiles:
+		m.cfg.LastTab = "profiles"
+	case tabDiagnostics:
+		m.cfg.LastTab = "diagnostics"
+	case tabSettings:
+		m.cfg.LastTab = "settings"
 	}
 	if sel, ok := m.groupList.SelectedItem().(groupItem); ok && sel.name != "" {
 		m.cfg.LastGroup = sel.name
@@ -532,6 +613,23 @@ func (m *model) savePrefs() {
 	m.cfg.AllowLan = m.allowLan
 	m.cfg.TunEnabled = m.tunOn
 	_ = config.Save(m.mgr.Paths, m.cfg)
+}
+
+func (m *model) refreshDiagnostics() {
+	mode := m.mode
+	if mode == "" && m.cfg != nil {
+		mode = m.cfg.Mode
+	}
+	m.diagReport = diag.Analyze(mode, m.rules, m.proxies, m.conns, m.exitIP)
+	m.clampDiagCursor()
+}
+
+func (m model) diagIssueCount() int {
+	count := m.diagReport.RoutingIssueCount()
+	if m.ipProbe != nil && m.ipProbe.Rotating {
+		count++
+	}
+	return count
 }
 
 // setToast shows a transient colored feedback banner on the single footer line.
@@ -571,10 +669,10 @@ func sortAndCapConns(items []api.ConnectionItem, limit int) ([]api.ConnectionIte
 }
 
 func (m model) pollConnsTickCmd() tea.Cmd {
-	onDashboard := m.activeTab == tabDashboard
+	needConns := m.activeTab == tabDashboard || m.activeTab == tabDiagnostics
 	return tea.Tick(2*time.Second, func(time.Time) tea.Msg {
 		var msg connsPollMsg
-		if onDashboard {
+		if needConns {
 			if conns, err := m.client.GetConnections(); err == nil {
 				msg.conns, msg.connsCount = sortAndCapConns(conns.Connections, 30)
 				msg.totalUp = conns.UploadTotal
@@ -606,6 +704,7 @@ func (m model) loadStateCmd() tea.Cmd {
 		if err != nil {
 			return stateLoadedMsg{err: err}
 		}
+		rules, _ := m.client.GetRules()
 		var conns []api.ConnectionItem
 		var connsCount int
 		var totalUp, totalDown int64
@@ -621,6 +720,7 @@ func (m model) loadStateCmd() tea.Cmd {
 			tunOn:      liveCfg.Tun.Enable,
 			tunStack:   liveCfg.Tun.Stack,
 			proxies:    proxies,
+			rules:      rules,
 			sysProxyOn: detectSysProxy(),
 			conns:      conns,
 			connsCount: connsCount,
@@ -1121,7 +1221,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case spinner.TickMsg:
-		if m.toastType != toastBusy && !m.busy && !m.checkingIP {
+		if m.toastType != toastBusy && !m.busy && !m.checkingIP && !m.probingIP {
 			return m, nil
 		}
 		var cmd tea.Cmd
@@ -1164,6 +1264,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.totalUp = msg.totalUp
 		m.totalDown = msg.totalDown
 		m.proxies = msg.proxies
+		m.rules = msg.rules
+		m.refreshDiagnostics()
+		m.syncProfileNames()
 		if m.initialized {
 			m.savePrefs()
 		}
@@ -1173,11 +1276,25 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			prevGroup = sel.name
 		}
 
+		dynWarnMap := make(map[string]string)
+		if m.diagReport != nil {
+			for _, d := range m.diagReport.DynamicIssues {
+				switch d.Severity {
+				case diag.SeverityHigh:
+					dynWarnMap[d.TopGroup] = "LB!"
+				case diag.SeverityWarn:
+					if _, exists := dynWarnMap[d.TopGroup]; !exists {
+						dynWarnMap[d.TopGroup] = "AUTO!"
+					}
+				}
+			}
+		}
+
 		var selectors, autos []string
 		for name, p := range msg.proxies {
 			if p.Type == "Selector" {
 				selectors = append(selectors, name)
-			} else if p.Type == "URLTest" || p.Type == "Fallback" {
+			} else if p.Type == "URLTest" || p.Type == "Fallback" || p.Type == "LoadBalance" {
 				autos = append(autos, name)
 			}
 			if len(p.History) > 0 {
@@ -1212,10 +1329,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		for i, name := range ordered {
 			p := msg.proxies[name]
 			items = append(items, groupItem{
-				name:  name,
-				kind:  p.Type,
-				now:   p.Now,
-				count: len(p.All),
+				name:    name,
+				kind:    p.Type,
+				now:     p.Now,
+				count:   len(p.All),
+				warnTag: dynWarnMap[name],
 			})
 			if wantGroup != "" && name == wantGroup {
 				groupIdx = i
@@ -1248,13 +1366,28 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.exitIPErr = ""
 		m.exitIP = msg.info
+		m.refreshDiagnostics()
 		if m.toastType == toastBusy {
 			return m, m.setToast(toastSuccess, "✓ Exit IP updated")
 		}
 		return m, nil
 
+	case ipStabilityMsg:
+		m.probingIP = false
+		if msg.err != nil {
+			return m, m.setToast(toastWarn, "⚠ IP stability probe failed: "+msg.err.Error())
+		}
+		m.ipProbe = msg.report
+		if msg.report != nil && msg.report.Rotating {
+			return m, m.setToast(toastWarn, fmt.Sprintf("⚠ Upstream IP rotation detected: %s", strings.Join(msg.report.UniqueIPs, " ≠ ")))
+		}
+		if msg.report != nil {
+			return m, m.setToast(toastSuccess, fmt.Sprintf("✓ Exit IP consistent (%d/%d: %s)", msg.report.Succeeded, msg.report.Samples, strings.Join(msg.report.UniqueIPs, ", ")))
+		}
+		return m, nil
+
 	case connsPollMsg:
-		if msg.conns != nil || msg.connsCount == 0 && m.activeTab == tabDashboard {
+		if msg.conns != nil || msg.connsCount == 0 && (m.activeTab == tabDashboard || m.activeTab == tabDiagnostics) {
 			m.conns = msg.conns
 			m.connsCount = msg.connsCount
 			if msg.totalUp > 0 || msg.totalDown > 0 {
@@ -1268,6 +1401,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.allowLan = msg.liveCfg.AllowLan
 			m.tunOn = msg.liveCfg.Tun.Enable
 			m.tunStack = msg.liveCfg.Tun.Stack
+		}
+		if msg.conns != nil || msg.liveCfg != nil {
+			m.refreshDiagnostics()
 		}
 		return m, m.pollConnsTickCmd()
 
@@ -1292,6 +1428,28 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.busy = false
 		if msg.err != nil {
 			return m, m.setToast(toastError, "✗ "+msg.err.Error())
+		}
+		if m.cfg != nil {
+			if m.cfg.Profiles == nil {
+				m.cfg.Profiles = make(map[string]config.ProfileMeta)
+			}
+			if msg.deleteProfile != "" {
+				delete(m.cfg.Profiles, msg.deleteProfile)
+			}
+			if msg.upsertProfile != nil {
+				m.cfg.Profiles[msg.upsertProfile.Name] = msg.upsertProfile.Meta
+			}
+			for k, v := range msg.upsertProfiles {
+				m.cfg.Profiles[k] = v
+			}
+			if msg.setActiveProfile != nil {
+				m.cfg.ActiveProfile = *msg.setActiveProfile
+			}
+			if msg.setCustomRules != nil {
+				m.cfg.CustomRules = msg.setCustomRules
+			}
+			m.syncProfileNames()
+			m.refreshDiagnostics()
 		}
 		var cmds []tea.Cmd
 		if cmd := m.setToast(msg.kind, msg.status); cmd != nil {
@@ -1356,6 +1514,12 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.diveMode = false
 			return m, tea.ClearScreen
 		}
+		if m.profileAddOpen {
+			return m.handleProfileModalKey(msg)
+		}
+		if m.profileConfirmDel != "" {
+			return m.handleProfileDeleteKey(msg)
+		}
 		if m.isFiltering() {
 			if msg.String() == "ctrl+c" {
 				m.cancel()
@@ -1389,9 +1553,33 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.ClearScreen
 
 		case "3":
-			m.activeTab = tabSettings
+			m.activeTab = tabProfiles
+			m.savePrefs()
 			return m, tea.ClearScreen
 
+		case "4":
+			m.activeTab = tabDiagnostics
+			m.savePrefs()
+			return m, tea.ClearScreen
+
+		case "5":
+			m.activeTab = tabSettings
+			m.savePrefs()
+			return m, tea.ClearScreen
+		}
+
+		if m.activeTab == tabProfiles {
+			if nm, cmd, handled := m.handleProfilesKey(msg); handled {
+				return nm, cmd
+			}
+		}
+		if m.activeTab == tabDiagnostics {
+			if nm, cmd, handled := m.handleDiagnosticsKey(msg); handled {
+				return nm, cmd
+			}
+		}
+
+		switch msg.String() {
 		case "p":
 			m.busy = true
 			label := "Starting proxy daemon..."
@@ -1529,6 +1717,15 @@ func (m model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		return m.updateActiveList(key)
 	}
 
+	if m.activeTab == tabProfiles && (msg.Button == tea.MouseButtonWheelUp || msg.Button == tea.MouseButtonWheelDown || (msg.Button == tea.MouseButtonLeft && msg.Action == tea.MouseActionPress)) {
+		// Allow top nav tabs to be clicked even on Profiles tab.
+		if msg.Y == 0 {
+			// Fall through to global nav bar check below.
+		} else {
+			return m.handleProfilesMouse(msg)
+		}
+	}
+
 	if msg.Button != tea.MouseButtonLeft || msg.Action != tea.MouseActionPress {
 		return m, nil
 	}
@@ -1550,12 +1747,28 @@ func (m model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		m.activeTab = tabProxies
 		m.savePrefs()
 		return m, tea.ClearScreen
+	case zone.Get("tab:profiles").InBounds(msg):
+		m.activeTab = tabProfiles
+		m.savePrefs()
+		return m, tea.ClearScreen
+	case zone.Get("tab:diagnostics").InBounds(msg):
+		m.activeTab = tabDiagnostics
+		m.savePrefs()
+		return m, tea.ClearScreen
 	case zone.Get("tab:settings").InBounds(msg):
 		m.activeTab = tabSettings
+		m.savePrefs()
 		return m, tea.ClearScreen
 	case zone.Get("btn:poweroff").InBounds(msg):
 		m.busy = true
 		return m, tea.Batch(m.setToast(toastBusy, "Powering off daemon, system proxy & menu bar..."), m.powerOffAndQuitCmd())
+	}
+
+	if m.activeTab == tabProfiles {
+		return m.handleProfilesMouse(msg)
+	}
+	if m.activeTab == tabDiagnostics {
+		return m.handleDiagnosticsMouse(msg)
 	}
 
 	// Settings tab controls
@@ -1685,6 +1898,16 @@ func (m model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			m.busy = true
 			return m, tea.Batch(m.setToast(toastBusy, "Updating subscription..."), m.updateSubCmd())
 
+		case zone.Get("ctl:openprofiles").InBounds(msg):
+			m.activeTab = tabProfiles
+			m.savePrefs()
+			return m, tea.ClearScreen
+
+		case zone.Get("ctl:opendiag").InBounds(msg):
+			m.activeTab = tabDiagnostics
+			m.savePrefs()
+			return m, tea.ClearScreen
+
 		case zone.Get("ctl:checkip").InBounds(msg):
 			m.checkingIP = true
 			return m, tea.Batch(m.setToast(toastBusy, "Checking exit IP..."), m.fetchExitIPCmd())
@@ -1782,24 +2005,35 @@ func (m model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 func (m model) View() string {
 	w, _, leftBoxW, rightBoxW, bodyH := m.layout()
 
-	// Row 0: Single-line clean navigation bar (zero duplication)
-	dashTab := tabInactiveStyle.Render("1 Dashboard")
-	proxTab := tabInactiveStyle.Render("2 Proxies")
-	settTab := tabInactiveStyle.Render("3 Settings")
-	switch m.activeTab {
-	case tabDashboard:
-		dashTab = tabActiveStyle.Render("1 Dashboard")
-	case tabProxies:
-		proxTab = tabActiveStyle.Render("2 Proxies")
-	case tabSettings:
-		settTab = tabActiveStyle.Render("3 Settings")
+	// Row 0: Responsive single-line 5-tab navigation bar
+	dashLabel, proxLabel, profLabel, diagLabel, settLabel := "1 Dashboard", "2 Proxies", "3 Profiles", "4 Diagnostics", "5 Settings"
+	if w < 96 {
+		dashLabel, proxLabel, profLabel, diagLabel, settLabel = "1 Dash", "2 Proxy", "3 Sub", "4 Diag", "5 Set"
+	} else if w < 122 {
+		dashLabel, proxLabel, profLabel, diagLabel, settLabel = "1 Dash", "2 Proxies", "3 Profiles", "4 Diag", "5 Settings"
 	}
+	if issueN := m.diagIssueCount(); issueN > 0 {
+		diagLabel = fmt.Sprintf("%s·%d", diagLabel, issueN)
+	}
+
+	renderTab := func(t tabView, label string) string {
+		if m.activeTab == t {
+			return tabActiveStyle.Render(label)
+		}
+		if t == tabDiagnostics && m.diagIssueCount() > 0 {
+			return delayMedStyle.Padding(0, 1).Render(label)
+		}
+		return tabInactiveStyle.Render(label)
+	}
+
 	leftNav := fmt.Sprintf(
-		"%s   %s  %s  %s",
+		"%s  %s %s %s %s %s",
 		zone.Mark("btn:dive", badgeStyle.Render("MANTA")),
-		zone.Mark("tab:dashboard", dashTab),
-		zone.Mark("tab:proxies", proxTab),
-		zone.Mark("tab:settings", settTab),
+		zone.Mark("tab:dashboard", renderTab(tabDashboard, dashLabel)),
+		zone.Mark("tab:proxies", renderTab(tabProxies, proxLabel)),
+		zone.Mark("tab:profiles", renderTab(tabProfiles, profLabel)),
+		zone.Mark("tab:diagnostics", renderTab(tabDiagnostics, diagLabel)),
+		zone.Mark("tab:settings", renderTab(tabSettings, settLabel)),
 	)
 
 	connBadge := pillOfflineStyle.Render("● OFFLINE")
@@ -1807,13 +2041,16 @@ func (m model) View() string {
 		connBadge = pillOnlineStyle.Render("● ONLINE")
 	}
 	powerBtn := zone.Mark("btn:poweroff", pillOfflineStyle.Render("Power Off"))
-	rightNav := fmt.Sprintf(
-		"%s  %s  %s  %s",
-		connBadge,
-		speedUpStyle.Render("↑ "+formatSpeed(m.up)),
-		speedDownStyle.Render("↓ "+formatSpeed(m.down)),
-		powerBtn,
-	)
+	rightNav := fmt.Sprintf("%s  %s", connBadge, powerBtn)
+	if w >= 90 {
+		rightNav = fmt.Sprintf(
+			"%s  %s  %s  %s",
+			connBadge,
+			speedUpStyle.Render("↑ "+formatSpeed(m.up)),
+			speedDownStyle.Render("↓ "+formatSpeed(m.down)),
+			powerBtn,
+		)
+	}
 	header := joinLeftRight(leftNav, rightNav, w)
 	divider := headerRuleStyle.Render(strings.Repeat("─", w))
 
@@ -1827,6 +2064,10 @@ func (m model) View() string {
 			body = m.renderDashboard(w, bodyH)
 		case tabProxies:
 			body = m.renderProxies(w, leftBoxW, rightBoxW, bodyH)
+		case tabProfiles:
+			body = m.renderProfiles(w, leftBoxW, rightBoxW, bodyH)
+		case tabDiagnostics:
+			body = m.renderDiagnostics(w, bodyH)
 		case tabSettings:
 			body = m.renderSettings(w, bodyH)
 		}
@@ -1978,11 +2219,15 @@ func (m model) renderFooter(w int) string {
 	var hints string
 	switch m.activeTab {
 	case tabDashboard:
-		hints = "1/2/3: Tabs  •  p: Daemon  •  u: TUN  •  s: SysProxy  •  m: Mode  •  i: Check IP  •  q: Close UI  •  Q: Power Off All"
+		hints = "1-5: Tabs  •  p: Daemon  •  u: TUN  •  s: SysProxy  •  m: Mode  •  i: Check IP  •  q: Close UI  •  Q: Power Off All"
 	case tabProxies:
-		hints = "1/2/3: Tabs  •  Click/Enter: Switch Node  •  /: Search  •  o: Sort Speed  •  t/T: Test  •  q: Close UI  •  Q: Power Off All"
+		hints = "1-5: Tabs  •  Click/Enter: Switch Node  •  /: Search  •  o: Sort Speed  •  t/T: Test  •  q: Close UI  •  Q: Power Off All"
+	case tabProfiles:
+		hints = "1-5: Tabs  •  a: Add  •  Enter: Activate  •  u/U: Update/All  •  d: Delete  •  q: Close UI  •  Q: Power Off All"
+	case tabDiagnostics:
+		hints = "1-5: Tabs  •  t: Probe IP 4x  •  f/Enter: Align/Pin Fix  •  R: Pin Rule  •  r: Re-Scan  •  q: Close UI"
 	case tabSettings:
-		hints = "1/2/3: Tabs  •  Click any setting to toggle & auto-save  •  q: Close UI  •  Q: Power Off All"
+		hints = "1-5: Tabs  •  Click any setting to toggle & auto-save  •  q: Close UI  •  Q: Power Off All"
 	}
 	return dimStyle.Render(ansi.Truncate(hints, w, "…"))
 }
@@ -2210,7 +2455,7 @@ func (m model) renderDashboard(totalW, bodyH int) string {
 			quotaTag = " " + dimStyle.Render("("+q+")")
 		}
 	}
-	profileRow := kvValStyle.Render(profile) + quotaTag + " " + zone.Mark("ctl:updatesub", miniBtnStyle.Render("Update"))
+	profileRow := zone.Mark("ctl:openprofiles", kvValStyle.Render(profile)) + quotaTag + " " + zone.Mark("ctl:updatesub", miniBtnStyle.Render("Update"))
 
 	c1Lines := []string{
 		joinLeftRight(cardTitleStyle.Render("Controls & Core"), dimStyle.Render("mihomo "+m.version), tlW),
@@ -2262,9 +2507,13 @@ func (m model) renderDashboard(totalW, bodyH int) string {
 		peakLabel = " " + dimStyle.Render("peak "+formatSpeed(m.peakDown))
 	}
 	checkIPBtn := zone.Mark("ctl:checkip", miniBtnStyle.Render("Check IP"))
+	netHeaderRight := checkIPBtn
+	if issueN := m.diagIssueCount(); issueN > 0 {
+		netHeaderRight = zone.Mark("ctl:opendiag", toastWarnStyle.Render(fmt.Sprintf("⚠ %d", issueN))) + " " + checkIPBtn
+	}
 
 	c2Lines := []string{
-		joinLeftRight(cardTitleStyle.Render("Network & Exit"), checkIPBtn, trW),
+		joinLeftRight(cardTitleStyle.Render("Network & Exit"), netHeaderRight, trW),
 		dimStyle.Render(strings.Repeat("─", trW)),
 		kvLine("Exit IP", ipVal, trW),
 		kvLine("Location", locVal, trW),

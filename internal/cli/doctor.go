@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -16,16 +17,19 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/0xfelixli/manta/internal/api"
+	"github.com/0xfelixli/manta/internal/diag"
 	"github.com/0xfelixli/manta/internal/sysproxy"
 )
 
 var (
 	doctorFix  bool
+	doctorDeep bool
 	doctorJSON bool
 )
 
 func init() {
 	doctorCmd.Flags().BoolVar(&doctorFix, "fix", false, "Automatically repair common issues (stale PID, LAN DNS bypassing TUN)")
+	doctorCmd.Flags().BoolVar(&doctorDeep, "deep", false, "Run active exit-IP stability probe (4 fresh connections) to detect upstream IP rotation")
 	doctorCmd.Flags().BoolVar(&doctorJSON, "json", false, "Output diagnostic report as structured JSON")
 	rootCmd.AddCommand(doctorCmd)
 }
@@ -238,6 +242,7 @@ var doctorCmd = &cobra.Command{
 		}
 
 		// 7. Live Outbound Proxy Connectivity & Exit IP
+		var exitInfo *api.ExitIPInfo
 		if running {
 			proxyURL, _ := url.Parse("http://" + inboundAddr)
 			hc := &http.Client{
@@ -258,13 +263,105 @@ var doctorCmd = &cobra.Command{
 				_ = resp.Body.Close()
 				detail := fmt.Sprintf("HTTP %d via proxy in %dms", resp.StatusCode, rtt)
 				if info, ipErr := api.FetchExitIP(cfg.MixedPort); ipErr == nil {
+					exitInfo = info
 					detail += fmt.Sprintf(" • Exit: %s (%s)", info.IP, info.CountryCode)
+					if risk := diag.ClassifyIPRisk(info); risk != nil && risk.Datacenter {
+						detail += fmt.Sprintf(" [%s datacenter]", risk.Provider)
+					}
 				}
 				checks = append(checks, doctorCheck{
 					Name:   "Outbound Connectivity",
 					Status: "ok",
 					Detail: detail,
 				})
+			}
+		}
+
+		// 8. Routing Consistency & Proxy Group Stability
+		if running && liveCfg != nil {
+			proxies, pErr := client.GetProxies()
+			rules, _ := client.GetRules()
+			var conns []api.ConnectionItem
+			if cs, cErr := client.GetConnections(); cErr == nil && cs != nil {
+				conns = cs.Connections
+			}
+			if pErr == nil {
+				rep := diag.Analyze(liveCfg.Mode, rules, proxies, conns, exitInfo)
+				if len(rep.SplitIssues) == 0 {
+					checks = append(checks, doctorCheck{
+						Name:   "Routing Consistency",
+						Status: "ok",
+						Detail: "Session-affinity domains (Google/Gemini, OpenAI, Claude) share consistent exits",
+					})
+				} else {
+					parts := make([]string, 0, len(rep.SplitIssues))
+					for _, iss := range rep.SplitIssues {
+						parts = append(parts, iss.Summary)
+					}
+					checks = append(checks, doctorCheck{
+						Name:   "Routing Consistency",
+						Status: "warn",
+						Detail: strings.Join(parts, "; "),
+						Hint:   "Align groups in `manta tui` (4 Diagnostics) or add a custom rule with `manta rule add`",
+					})
+				}
+
+				var dynWarns []diag.DynamicGroupIssue
+				for _, d := range rep.DynamicIssues {
+					if d.Severity == diag.SeverityHigh || d.Severity == diag.SeverityWarn {
+						dynWarns = append(dynWarns, d)
+					}
+				}
+				if len(dynWarns) == 0 {
+					checks = append(checks, doctorCheck{
+						Name:   "Proxy Group Stability",
+						Status: "ok",
+						Detail: "Active proxy chains do not use LoadBalance or URLTest auto-switching",
+					})
+				} else {
+					parts := make([]string, 0, len(dynWarns))
+					for _, d := range dynWarns {
+						parts = append(parts, fmt.Sprintf("%s (%s)", d.TopGroup, d.DynamicType))
+					}
+					checks = append(checks, doctorCheck{
+						Name:   "Proxy Group Stability",
+						Status: "warn",
+						Detail: fmt.Sprintf("Auto-switching groups active: %s", strings.Join(parts, ", ")),
+						Hint:   "Pin a fixed node in `manta tui` (4 Diagnostics) to prevent mid-session IP drift",
+					})
+				}
+			}
+
+			// 9. Optional Deep Probe: Multi-connection exit IP rotation check
+			if doctorDeep {
+				probeCtx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+				probeRep, probeErr := api.ProbeExitIPStability(probeCtx, cfg.MixedPort, 4)
+				cancel()
+				if probeErr != nil {
+					checks = append(checks, doctorCheck{
+						Name:   "Exit IP Stability",
+						Status: "warn",
+						Detail: fmt.Sprintf("stability probe failed: %v", probeErr),
+						Hint:   "Ensure outbound proxy connectivity is healthy and retry",
+					})
+				} else if probeRep.Rotating {
+					checks = append(checks, doctorCheck{
+						Name:   "Exit IP Stability",
+						Status: "warn",
+						Detail: fmt.Sprintf("Upstream IP rotation detected (%d/%d samples): %s", probeRep.Succeeded, probeRep.Samples, strings.Join(probeRep.UniqueIPs, " ≠ ")),
+						Hint:   "Upstream node rotates exit IPs across connections; switch to a single-exit node",
+					})
+				} else {
+					ip := "-"
+					if len(probeRep.UniqueIPs) > 0 {
+						ip = probeRep.UniqueIPs[0]
+					}
+					checks = append(checks, doctorCheck{
+						Name:   "Exit IP Stability",
+						Status: "ok",
+						Detail: fmt.Sprintf("%d/%d fresh connections consistent (%s via %s)", probeRep.Succeeded, probeRep.Samples, ip, probeRep.Endpoint),
+					})
+				}
 			}
 		}
 

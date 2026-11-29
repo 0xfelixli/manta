@@ -1,0 +1,172 @@
+package diag
+
+import (
+	"testing"
+
+	"github.com/0xfelixli/manta/internal/api"
+)
+
+func TestCheckSplitRouting_GoogleGemini(t *testing.T) {
+	proxies := map[string]api.ProxyInfo{
+		"🤖AI网站": {
+			Name: "🤖AI网站",
+			Type: "Selector",
+			Now:  "🇯🇵AWS日本01",
+			All:  []string{"🇯🇵AWS日本01", "🇯🇵AWS日本02"},
+		},
+		"🚀节点选择": {
+			Name: "🚀节点选择",
+			Type: "Selector",
+			Now:  "🇯🇵AWS日本02",
+			All:  []string{"🇯🇵AWS日本01", "🇯🇵AWS日本02"},
+		},
+		"🇯🇵AWS日本01": {Name: "🇯🇵AWS日本01", Type: "Shadowsocks"},
+		"🇯🇵AWS日本02": {Name: "🇯🇵AWS日本02", Type: "Shadowsocks"},
+	}
+
+	rules := []api.RuleItem{
+		{Type: "DomainSuffix", Payload: "gemini.google.com", Proxy: "🤖AI网站"},
+		{Type: "RULE-SET", Payload: "category-ai-!cn", Proxy: "🤖AI网站"},
+		{Type: "Match", Payload: "", Proxy: "🚀节点选择"},
+	}
+
+	issues := CheckSplitRouting("rule", rules, proxies, nil)
+	if len(issues) == 0 {
+		t.Fatalf("expected split routing issue for Google / Gemini, got none")
+	}
+
+	var googleIssue *SplitRoutingIssue
+	for i := range issues {
+		if issues[i].Family == "Google / Gemini" {
+			googleIssue = &issues[i]
+			break
+		}
+	}
+	if googleIssue == nil {
+		t.Fatalf("expected Google / Gemini issue, got %+v", issues)
+	}
+	if len(googleIssue.DistinctLeaves) != 2 {
+		t.Fatalf("expected 2 distinct leaves, got %v", googleIssue.DistinctLeaves)
+	}
+	if googleIssue.AlignTargetNode != "🇯🇵AWS日本01" {
+		t.Fatalf("expected AlignTargetNode 🇯🇵AWS日本01, got %q", googleIssue.AlignTargetNode)
+	}
+	if len(googleIssue.AlignGroups) != 2 {
+		t.Fatalf("expected 2 AlignGroups, got %v", googleIssue.AlignGroups)
+	}
+	if len(googleIssue.SuggestedRules) != 1 || googleIssue.SuggestedRules[0] != "DOMAIN-SUFFIX,google.com,🤖AI网站" {
+		t.Fatalf("unexpected SuggestedRules: %v", googleIssue.SuggestedRules)
+	}
+}
+
+func TestCheckSplitRouting_LiveConnectionsAndModes(t *testing.T) {
+	proxies := map[string]api.ProxyInfo{
+		"🤖AI网站": {Name: "🤖AI网站", Type: "Selector", Now: "NodeA", All: []string{"NodeA", "NodeB"}},
+		"🚀节点选择": {Name: "🚀节点选择", Type: "Selector", Now: "NodeA", All: []string{"NodeA", "NodeB"}},
+		"NodeA":  {Name: "NodeA", Type: "Trojan"},
+		"NodeB":  {Name: "NodeB", Type: "Trojan"},
+	}
+	rules := []api.RuleItem{
+		{Type: "DOMAIN-SUFFIX", Payload: "google.com", Proxy: "🚀节点选择"},
+	}
+
+	// Same leaf via static rules -> no split
+	if got := CheckSplitRouting("rule", rules, proxies, nil); len(got) != 0 {
+		t.Fatalf("expected no split when both resolve to NodeA, got %+v", got)
+	}
+
+	// Live connection shows www.google.com actually exited via NodeB (Chains: [leaf, ..., topGroup])
+	conns := []api.ConnectionItem{
+		{
+			Rule:   "Match",
+			Chains: []string{"NodeB", "🚀节点选择"},
+		},
+	}
+	conns[0].Metadata.Host = "www.google.com"
+
+	got := CheckSplitRouting("rule", rules, proxies, conns)
+	if len(got) != 1 || got[0].Family != "Google / Gemini" {
+		t.Fatalf("expected live connection split issue, got %+v", got)
+	}
+
+	// Global and Direct modes should suppress split-routing checks
+	if got := CheckSplitRouting("global", rules, proxies, conns); len(got) != 0 {
+		t.Fatalf("expected no split issues in global mode, got %+v", got)
+	}
+	if got := CheckSplitRouting("direct", rules, proxies, conns); len(got) != 0 {
+		t.Fatalf("expected no split issues in direct mode, got %+v", got)
+	}
+}
+
+func TestCheckGroupStability_NestedAndCycleSafe(t *testing.T) {
+	proxies := map[string]api.ProxyInfo{
+		"🤖AI网站": {
+			Name: "🤖AI网站",
+			Type: "Selector",
+			Now:  "♻️自动选择",
+			All:  []string{"♻️自动选择", "Node1", "Node2"},
+		},
+		"🚀节点选择": {
+			Name: "🚀节点选择",
+			Type: "Selector",
+			Now:  "⚖️负载均衡",
+			All:  []string{"⚖️负载均衡"}, // Node1 is NOT directly in All -> CanPin must be false
+		},
+		"♻️自动选择": {
+			Name: "♻️自动选择",
+			Type: "URLTest",
+			Now:  "Node1",
+			All:  []string{"Node1", "Node2"},
+		},
+		"⚖️负载均衡": {
+			Name: "⚖️负载均衡",
+			Type: "LoadBalance",
+			Now:  "",
+			All:  []string{"Node1", "Node2"},
+		},
+		// Cycle guard test
+		"LoopA": {Name: "LoopA", Type: "Selector", Now: "LoopB", All: []string{"LoopB"}},
+		"LoopB": {Name: "LoopB", Type: "Selector", Now: "LoopA", All: []string{"LoopA"}},
+		"Node1": {Name: "Node1", Type: "VMess"},
+		"Node2": {Name: "Node2", Type: "VMess"},
+	}
+
+	issues := CheckGroupStability(proxies)
+	if len(issues) < 4 {
+		t.Fatalf("expected at least 4 dynamic group issues, got %+v", issues)
+	}
+	if issues[0].Severity != SeverityHigh {
+		t.Fatalf("expected LoadBalance high severity sorted first, got %+v", issues[0])
+	}
+
+	var foundAI, foundMain bool
+	for _, iss := range issues {
+		if iss.TopGroup == "🤖AI网站" {
+			foundAI = true
+			if !iss.CanPin || iss.LeafNode != "Node1" || iss.DynamicType != "URLTest" {
+				t.Fatalf("unexpected AI group issue: %+v", iss)
+			}
+		}
+		if iss.TopGroup == "🚀节点选择" {
+			foundMain = true
+			if iss.CanPin {
+				t.Fatalf("expected CanPin=false when leaf is not in Selector.All: %+v", iss)
+			}
+		}
+	}
+	if !foundAI || !foundMain {
+		t.Fatalf("expected both AI and main selector issues, got %+v", issues)
+	}
+}
+
+func TestClassifyIPRisk(t *testing.T) {
+	aws := ClassifyIPRisk(&api.ExitIPInfo{IP: "54.238.103.4", ISP: "Amazon.com, Inc."})
+	if aws == nil || !aws.Datacenter || aws.Provider != "AWS" {
+		t.Fatalf("expected AWS datacenter risk, got %+v", aws)
+	}
+
+	res := ClassifyIPRisk(&api.ExitIPInfo{IP: "1.2.3.4", ISP: "NTT Communications"})
+	if res == nil || res.Datacenter {
+		t.Fatalf("expected non-datacenter ISP, got %+v", res)
+	}
+}

@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/user"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -208,16 +210,63 @@ func Save(p Paths, cfg *AppConfig) error {
 	return nil
 }
 
+// ValidateProfileName checks that a subscription profile name is safe for use as a filename.
+func ValidateProfileName(name string) error {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return fmt.Errorf("profile name cannot be empty")
+	}
+	if len(trimmed) > 64 {
+		return fmt.Errorf("profile name is too long (max 64 characters)")
+	}
+	if trimmed == "." || trimmed == ".." || strings.Contains(trimmed, "..") || strings.ContainsAny(trimmed, `/\`) {
+		return fmt.Errorf("invalid profile name %q", name)
+	}
+	return nil
+}
+
+// MaskURL redacts path tokens and query secrets from a subscription URL for display.
+func MaskURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "(local)"
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "(url)"
+	}
+	return fmt.Sprintf("%s://%s/…", u.Scheme, u.Host)
+}
+
 // FetchProfile downloads a Clash YAML subscription, validates it, and extracts Subscription-Userinfo quota headers.
 func FetchProfile(p Paths, name, subURL string) (ProfileMeta, error) {
+	return FetchProfileWithProxy(p, name, subURL, 0)
+}
+
+// FetchProfileWithProxy downloads a Clash YAML subscription (optionally through local mixed port),
+// validates it, and extracts Subscription-Userinfo quota headers.
+func FetchProfileWithProxy(p Paths, name, subURL string, proxyPort int) (ProfileMeta, error) {
 	meta := ProfileMeta{
 		URL:       subURL,
 		UpdatedAt: time.Now(),
 	}
+	if err := ValidateProfileName(name); err != nil {
+		return meta, err
+	}
+	name = strings.TrimSpace(name)
 	if err := p.EnsureDirs(); err != nil {
 		return meta, err
 	}
 	client := &http.Client{Timeout: 30 * time.Second}
+	if proxyPort > 0 {
+		proxyURL, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", proxyPort))
+		if err != nil {
+			return meta, fmt.Errorf("invalid proxy port %d: %w", proxyPort, err)
+		}
+		client.Transport = &http.Transport{
+			Proxy: http.ProxyURL(proxyURL),
+		}
+	}
 	req, err := http.NewRequest(http.MethodGet, subURL, nil)
 	if err != nil {
 		return meta, fmt.Errorf("invalid subscription URL: %w", err)
@@ -251,6 +300,30 @@ func FetchProfile(p Paths, name, subURL string) (ProfileMeta, error) {
 	}
 	fixOwner(p.ProfilePath(name))
 	return meta, nil
+}
+
+// DeleteProfile removes a saved subscription profile and updates ActiveProfile if needed.
+func DeleteProfile(p Paths, cfg *AppConfig, name string) error {
+	if _, ok := cfg.Profiles[name]; !ok {
+		return fmt.Errorf("profile %q not found", name)
+	}
+	delete(cfg.Profiles, name)
+	if err := os.Remove(p.ProfilePath(name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove profile file: %w", err)
+	}
+	if cfg.ActiveProfile == name {
+		if len(cfg.Profiles) == 0 {
+			cfg.ActiveProfile = ""
+		} else {
+			names := make([]string, 0, len(cfg.Profiles))
+			for k := range cfg.Profiles {
+				names = append(names, k)
+			}
+			sort.Strings(names)
+			cfg.ActiveProfile = names[0]
+		}
+	}
+	return Save(p, cfg)
 }
 
 func parseSubscriptionUserinfo(header string, meta *ProfileMeta) {

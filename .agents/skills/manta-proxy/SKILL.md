@@ -29,6 +29,7 @@ description: >-
 
 ```bash
 manta doctor --json
+manta doctor --deep --json   # Include routing split, dynamic group & 4x exit-IP rotation probe
 manta status --ip --json
 curl -x http://127.0.0.1:7890 -sS --max-time 8 -o /dev/null -w "HTTP %{http_code} in %{time_total}s\n" https://www.gstatic.com/generate_204
 ```
@@ -91,6 +92,8 @@ manta up               # Start local HTTP/SOCKS5 proxy on 127.0.0.1:7890
 manta up --tun         # Start with full-system TUN capture (prompts macOS Touch ID / password)
 manta down             # Power off daemon, disable macOS system proxy, and close menu bar
 manta mode rule        # Switch between rule, global, and direct
-manta sub ls           # View profiles, traffic quota, and expiration dates
-manta sub update       # Refresh active subscription and quota metadata
+manta sub ls                         # View profiles, traffic quota, and expiration dates
+manta sub add <name> "<url>" [--proxy] # Import subscription (optionally via local proxy)
+manta sub update [--proxy]           # Refresh active subscription and quota metadata
+manta sub rm <name>                  # Delete a saved subscription profile
 ```

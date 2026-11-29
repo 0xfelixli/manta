@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -139,6 +140,30 @@ type delayResp struct {
 type TrafficSample struct {
 	Up   int64 `json:"up"`
 	Down int64 `json:"down"`
+}
+
+// RuleItem represents a single routing rule returned by GET /rules.
+type RuleItem struct {
+	Type    string `json:"type"`
+	Payload string `json:"payload"`
+	Proxy   string `json:"proxy"`
+	Size    int    `json:"size,omitempty"`
+}
+
+type rulesResp struct {
+	Rules []RuleItem `json:"rules"`
+}
+
+// ExitStabilityReport captures the result of probing exit IP across fresh connections.
+type ExitStabilityReport struct {
+	Samples   int       `json:"samples"`
+	Succeeded int       `json:"succeeded"`
+	UniqueIPs []string  `json:"unique_ips"`
+	SampleIPs []string  `json:"sample_ips"`
+	Endpoint  string    `json:"endpoint"`
+	Rotating  bool      `json:"rotating"`
+	CheckedAt time.Time `json:"checked_at"`
+	Err       string    `json:"err,omitempty"`
 }
 
 // NewClient constructs a controller API client from host:port and optional secret.
@@ -401,6 +426,130 @@ func (c *Client) GetProxies() (map[string]ProxyInfo, error) {
 		return nil, err
 	}
 	return res.Proxies, nil
+}
+
+// GetRules returns the active routing rules from GET /rules.
+func (c *Client) GetRules() ([]RuleItem, error) {
+	var res rulesResp
+	if err := c.doJSON(http.MethodGet, "/rules", nil, &res); err != nil {
+		return nil, err
+	}
+	return res.Rules, nil
+}
+
+// ProbeExitIPStability sends multiple non-keepalive requests through the local proxy
+// to a single domain-based IP echo endpoint to detect upstream multi-exit IP rotation.
+func ProbeExitIPStability(ctx context.Context, mixedPort int, samples int) (*ExitStabilityReport, error) {
+	if samples <= 0 {
+		samples = 4
+	}
+	proxyURL, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", mixedPort))
+	if err != nil {
+		return nil, err
+	}
+	// DisableKeepAlives ensures every sample establishes a fresh TCP/TLS connection
+	// rather than reusing a single pinned upstream socket.
+	tr := &http.Transport{
+		Proxy:             http.ProxyURL(proxyURL),
+		DisableKeepAlives: true,
+	}
+	defer tr.CloseIdleConnections()
+
+	httpClient := &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: tr,
+	}
+
+	endpoints := []string{
+		"https://api.ipify.org",
+		"https://ifconfig.me/ip",
+		"https://icanhazip.com",
+	}
+
+	fetchOnce := func(ep string) (string, error) {
+		reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, ep, nil)
+		if err != nil {
+			return "", err
+		}
+		req.Header.Set("User-Agent", "curl/8.5.0")
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			return "", err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return "", fmt.Errorf("HTTP %d", resp.StatusCode)
+		}
+		b, err := io.ReadAll(io.LimitReader(resp.Body, 128))
+		if err != nil {
+			return "", err
+		}
+		ipStr := strings.TrimSpace(string(b))
+		if net.ParseIP(ipStr) == nil {
+			return "", fmt.Errorf("invalid IP response %q", ipStr)
+		}
+		return ipStr, nil
+	}
+
+	report := &ExitStabilityReport{
+		Samples:   samples,
+		CheckedAt: time.Now(),
+	}
+
+	var lockedEndpoint string
+	var firstIP string
+	var lastErr error
+	for _, ep := range endpoints {
+		ip, err := fetchOnce(ep)
+		if err == nil {
+			lockedEndpoint = ep
+			firstIP = ip
+			break
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			break
+		}
+	}
+
+	if lockedEndpoint == "" {
+		if lastErr == nil {
+			lastErr = fmt.Errorf("all exit IP probe endpoints failed")
+		}
+		report.Err = lastErr.Error()
+		return report, lastErr
+	}
+
+	seen := map[string]bool{firstIP: true}
+	report.Endpoint = lockedEndpoint
+	report.Succeeded = 1
+	report.SampleIPs = append(report.SampleIPs, firstIP)
+	report.UniqueIPs = append(report.UniqueIPs, firstIP)
+
+	for i := 1; i < samples; i++ {
+		select {
+		case <-ctx.Done():
+			report.Rotating = len(report.UniqueIPs) > 1
+			return report, ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+		ip, err := fetchOnce(lockedEndpoint)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		report.Succeeded++
+		report.SampleIPs = append(report.SampleIPs, ip)
+		if !seen[ip] {
+			seen[ip] = true
+			report.UniqueIPs = append(report.UniqueIPs, ip)
+		}
+	}
+
+	report.Rotating = len(report.UniqueIPs) > 1
+	return report, nil
 }
 
 // SelectProxy sets the active node for a Selector proxy group.
