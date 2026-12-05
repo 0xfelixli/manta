@@ -1,12 +1,14 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -259,7 +261,7 @@ var nodeBestCmd = &cobra.Command{
 	Args:              cobra.MaximumNArgs(1),
 	ValidArgsFunction: completeGroupNames,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		_, _, _, client, err := loadContext()
+		_, cfg, _, client, err := loadContext()
 		if err != nil {
 			return err
 		}
@@ -272,20 +274,7 @@ var nodeBestCmd = &cobra.Command{
 		if len(args) == 1 {
 			groupName = args[0]
 		} else {
-			for name, p := range proxies {
-				if p.Type == "Selector" && (strings.Contains(name, "节点选择") || strings.EqualFold(name, "PROXY")) {
-					groupName = name
-					break
-				}
-			}
-			if groupName == "" {
-				for name, p := range proxies {
-					if p.Type == "Selector" && name != "GLOBAL" {
-						groupName = name
-						break
-					}
-				}
-			}
+			groupName = diag.FindPrimarySelector(proxies)
 		}
 		group, ok := proxies[groupName]
 		if !ok {
@@ -313,16 +302,12 @@ var nodeBestCmd = &cobra.Command{
 		}
 
 		if strings.EqualFold(strings.TrimSpace(nodeBestFor), "ai") {
-			ranked := diag.RankNodesForAI(client, candidates, 8)
-			if len(ranked) == 0 {
-				return fmt.Errorf("all %d candidate nodes in %q timed out", len(candidates), groupName)
+			ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+			defer cancel()
+			top, unlockRep, attempts, err := diag.SelectAndVerifyAINode(ctx, client, cfg.MixedPort, groupName, nil, candidates)
+			if err != nil {
+				return fmt.Errorf("select AI node in %q: %w", groupName, err)
 			}
-			top := ranked[0]
-			if err := client.SelectProxy(groupName, top.Node); err != nil {
-				return err
-			}
-			_ = client.CloseAllConnections()
-			_ = client.FlushFakeIP()
 
 			delayShown := top.AvgAIMs
 			if delayShown == 0 {
@@ -332,14 +317,15 @@ var nodeBestCmd = &cobra.Command{
 				enc := json.NewEncoder(os.Stdout)
 				enc.SetIndent("", "  ")
 				return enc.Encode(map[string]any{
-					"group":     groupName,
-					"node":      top.Node,
-					"delay_ms":  delayShown,
-					"ai_score":  top.Score,
-					"gemini_ok": top.GeminiOK,
-					"claude_ok": top.ClaudeOK,
-					"openai_ok": top.OpenAIOK,
-					"ranked":    ranked,
+					"group":             groupName,
+					"node":              top.Node,
+					"delay_ms":          delayShown,
+					"ai_score":          top.Score,
+					"gemini_ok":         top.GeminiOK,
+					"claude_ok":         top.ClaudeOK,
+					"openai_ok":         top.OpenAIOK,
+					"verified_attempts": attempts,
+					"ai_unlock":         unlockRep,
 				})
 			}
 			mark := func(ok bool) string {
@@ -348,14 +334,27 @@ var nodeBestCmd = &cobra.Command{
 				}
 				return cliOffline.Render("✗")
 			}
+			gemOK, claudeOK, openaiOK := top.GeminiOK, top.ClaudeOK, top.OpenAIOK
+			if unlockRep != nil {
+				for _, r := range unlockRep.Results {
+					switch r.Service {
+					case "Gemini":
+						gemOK = r.Available
+					case "Claude":
+						claudeOK = r.Available
+					case "OpenAI":
+						openaiOK = r.Available
+					}
+				}
+			}
 			fmt.Printf("%s Switched %s → %s (%s • Gemini %s Claude %s OpenAI %s)\n",
 				cliOnline.Render("✓"),
 				cliAccent.Render(groupName),
 				cliVal.Render(top.Node),
 				renderDelayCLI(delayShown),
-				mark(top.GeminiOK),
-				mark(top.ClaudeOK),
-				mark(top.OpenAIOK),
+				mark(gemOK),
+				mark(claudeOK),
+				mark(openaiOK),
 			)
 			return nil
 		}

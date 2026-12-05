@@ -320,7 +320,11 @@ func (m model) autoOptimizeCmd() tea.Cmd {
 	client := m.client
 	mgr := m.mgr
 	online := m.online
-	rep := m.diagReport
+	parentCtx := m.ctx
+	mode := m.mode
+	rules := m.rules
+	conns := m.conns
+	exitIP := m.exitIP
 	ipProbe := m.ipProbe
 	aiUnlock := m.aiUnlock
 	proxies := make(map[string]api.ProxyInfo, len(m.proxies))
@@ -334,161 +338,75 @@ func (m model) autoOptimizeCmd() tea.Cmd {
 			return actionResultMsg{err: fmt.Errorf("proxy daemon is offline; press 'p' to start")}
 		}
 
-		plan := diag.BuildOptimizePlan(rep, proxies)
-		var steps []string
-		changed := false
-		switchedNode := false
+		ctx, cancel := context.WithTimeout(parentCtx, 45*time.Second)
+		defer cancel()
+
 		var updatedRules []string
-
-		if len(plan.PinActions) > 0 {
-			pinned := 0
-			for _, act := range plan.PinActions {
-				if err := client.SelectProxy(act.Group, act.Node); err == nil {
-					pinned++
-					if p, ok := proxies[act.Group]; ok {
-						p.Now = act.Node
-						proxies[act.Group] = p
-					}
+		res, err := diag.RunAutoOptimize(ctx, diag.OptimizeOptions{
+			Client:      client,
+			MixedPort:   cfgSnap.MixedPort,
+			Mode:        mode,
+			Proxies:     proxies,
+			Rules:       rules,
+			Connections: conns,
+			ExitIP:      exitIP,
+			AIUnlock:    aiUnlock,
+			IPRotating:  ipProbe != nil && ipProbe.Rotating,
+			VerifyAI:    true,
+			AddRules: func(newRules []string) (int, error) {
+				if mgr == nil {
+					return 0, nil
 				}
-			}
-			if pinned > 0 {
-				changed = true
-				steps = append(steps, fmt.Sprintf("pinned %d dynamic group(s)", pinned))
-			}
-		}
-
-		if len(plan.AlignActions) > 0 {
-			aligned := 0
-			for _, act := range plan.AlignActions {
-				if err := client.SelectProxy(act.Group, act.Node); err == nil {
-					aligned++
-					if p, ok := proxies[act.Group]; ok {
-						p.Now = act.Node
-						proxies[act.Group] = p
-					}
-				}
-			}
-			if aligned > 0 {
-				changed = true
-				steps = append(steps, fmt.Sprintf("aligned %d split group(s)", aligned))
-			}
-		}
-
-		if len(plan.RuleActions) > 0 && mgr != nil {
-			existing := make(map[string]bool, len(cfgSnap.CustomRules))
-			for _, r := range cfgSnap.CustomRules {
-				existing[r] = true
-			}
-			var prepended []string
-			for _, r := range plan.RuleActions {
-				if !existing[r] {
-					prepended = append(prepended, r)
+				existing := make(map[string]bool, len(cfgSnap.CustomRules))
+				for _, r := range cfgSnap.CustomRules {
 					existing[r] = true
 				}
-			}
-			if len(prepended) > 0 {
+				var prepended []string
+				for _, r := range newRules {
+					if !existing[r] {
+						prepended = append(prepended, r)
+						existing[r] = true
+					}
+				}
+				if len(prepended) == 0 {
+					return 0, nil
+				}
 				cfgSnap.CustomRules = append(prepended, cfgSnap.CustomRules...)
-				if err := config.Save(mgr.Paths, cfgSnap); err == nil {
-					if err := config.BuildRuntimeConfig(mgr.Paths, cfgSnap); err == nil {
-						if err := client.ReloadConfig(mgr.Paths.RuntimeFile); err == nil {
-							updatedRules = cfgSnap.CustomRules
-							changed = true
-							steps = append(steps, fmt.Sprintf("added %d rule(s)", len(prepended)))
-						}
-					}
+				if err := config.Save(mgr.Paths, cfgSnap); err != nil {
+					return 0, err
 				}
-			}
+				if err := config.BuildRuntimeConfig(mgr.Paths, cfgSnap); err != nil {
+					return 0, err
+				}
+				if err := client.ReloadConfig(mgr.Paths.RuntimeFile); err != nil {
+					return 0, err
+				}
+				updatedRules = cfgSnap.CustomRules
+				return len(prepended), nil
+			},
+		})
+		if err != nil {
+			return actionResultMsg{err: err}
 		}
 
-		if (ipProbe != nil && ipProbe.Rotating) || plan.NeedCleanerNode || aiUnlock.BlockedCount() > 0 {
-			primary := findPrimarySelector(proxies)
-			if primary != "" {
-				var shared []string
-				if rep != nil {
-					for _, s := range rep.SplitIssues {
-						for _, r := range s.Routes {
-							if p, ok := proxies[r.TopGroup]; ok && p.Type == "Selector" {
-								shared = append(shared, r.TopGroup)
-							}
-						}
-					}
-				}
-				cands := diag.CandidateCleanNodes(primary, proxies, shared)
-				ranked := diag.RankNodesForAI(client, cands, 8)
-				if len(ranked) > 0 {
-					top := ranked[0]
-					if err := client.SelectProxy(primary, top.Node); err == nil {
-						for _, sg := range shared {
-							if sg == primary {
-								continue
-							}
-							if sp, ok := proxies[sg]; ok && sliceContainsStr(sp.All, top.Node) {
-								_ = client.SelectProxy(sg, top.Node)
-							}
-						}
-						switchedNode = true
-						changed = true
-						ms := top.AvgAIMs
-						if ms == 0 {
-							ms = top.BaseDelayMs
-						}
-						if top.Score > 0 {
-							steps = append(steps, fmt.Sprintf("switched to %s (%d/3 AI, %dms)", cleanDisplay(top.Node), top.Score, ms))
-						} else {
-							steps = append(steps, fmt.Sprintf("switched to %s (%dms)", cleanDisplay(top.Node), ms))
-						}
-					}
-				}
-			}
-		}
-
-		if plan.CloseConnections || changed {
-			_ = client.CloseAllConnections()
-			_ = client.FlushFakeIP()
-			if rep != nil && rep.StaleConns > 0 {
-				steps = append([]string{fmt.Sprintf("cleared %d stale conn(s)", rep.StaleConns)}, steps...)
-			}
-		}
-
-		if len(steps) == 0 {
+		if len(res.Actions) == 0 {
 			return actionResultMsg{
-				status: "✓ Already optimal — no routing or group issues found",
-				kind:   toastSuccess,
-				reload: true,
+				status:      "✓ Already optimal — no routing, group, or AI exit issues found",
+				kind:        toastSuccess,
+				reload:      true,
+				setAIUnlock: res.AIUnlock,
 			}
 		}
 		return actionResultMsg{
-			status:         "⚡ Optimized: " + strings.Join(steps, " • "),
+			status:         "⚡ Optimized: " + cleanDisplay(strings.Join(res.Actions, " • ")),
 			kind:           toastSuccess,
 			reload:         true,
-			refreshIP:      switchedNode || changed,
+			refreshIP:      res.SelectedNode != "" || len(res.Actions) > 0,
 			setCustomRules: updatedRules,
+			setExitIP:      res.ExitIP,
+			setAIUnlock:    res.AIUnlock,
 		}
 	}
-}
-
-func findPrimarySelector(proxies map[string]api.ProxyInfo) string {
-	for name, p := range proxies {
-		if p.Type == "Selector" && name != "GLOBAL" &&
-			(strings.Contains(name, "节点选择") || strings.EqualFold(name, "PROXY") || strings.EqualFold(name, "Proxy")) {
-			return name
-		}
-	}
-	for name, p := range proxies {
-		if p.Type == "Selector" && name != "GLOBAL" {
-			return name
-		}
-	}
-	return ""
-}
-
-func sliceContainsStr(items []string, target string) bool {
-	for _, it := range items {
-		if it == target {
-			return true
-		}
-	}
-	return false
 }
 
 func (m model) renderDiagnostics(w, bodyH int) string {

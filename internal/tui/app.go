@@ -111,6 +111,8 @@ type actionResultMsg struct {
 	upsertProfiles   map[string]config.ProfileMeta
 	deleteProfile    string
 	setCustomRules   []string
+	setExitIP        *api.ExitIPInfo
+	setAIUnlock      *api.AIUnlockReport
 }
 
 type ipStabilityMsg struct {
@@ -1482,11 +1484,22 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.reload {
 			cmds = append(cmds, tea.ClearScreen, m.loadStateCmd())
 		}
+		if msg.setExitIP != nil {
+			m.exitIP = msg.setExitIP
+			m.checkingIP = false
+		}
+		if msg.setAIUnlock != nil {
+			m.aiUnlock = msg.setAIUnlock
+		}
 		if msg.refreshIP {
 			m.ipProbe = nil
-			m.aiUnlock = nil
-			m.checkingIP = true
-			cmds = append(cmds, m.fetchExitIPCmd())
+			if msg.setAIUnlock == nil {
+				m.aiUnlock = nil
+			}
+			if msg.setExitIP == nil {
+				m.checkingIP = true
+				cmds = append(cmds, m.fetchExitIPCmd())
+			}
 		}
 		return m, tea.Batch(cmds...)
 

@@ -154,10 +154,12 @@ var doctorCmd = &cobra.Command{
 				}
 			}
 
+			dnsFixed := false
 			if lanDNSBypass && doctorFix {
 				sysproxy.EnsureTunDNS()
 				time.Sleep(300 * time.Millisecond)
 				lanDNSBypass = false
+				dnsFixed = true
 			}
 
 			hostOut, _ := exec.Command("dscacheutil", "-q", "host", "-a", "name", "google.com").Output()
@@ -167,7 +169,7 @@ var doctorCmd = &cobra.Command{
 					Name:   "TUN DNS & Fake-IP",
 					Status: "ok",
 					Detail: "google.com resolves to Fake-IP (198.18.x.x) via utun hijack",
-					Fixed:  doctorFix && lanDNSBypass,
+					Fixed:  dnsFixed,
 				})
 			} else if lanDNSBypass {
 				checks = append(checks, doctorCheck{

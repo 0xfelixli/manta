@@ -316,6 +316,7 @@ func FetchExitIP(mixedPort int) (*ExitIPInfo, error) {
 	go func() {
 		select {
 		case <-ctx.Done():
+			ch <- res{err: ctx.Err()}
 			return
 		case <-time.After(150 * time.Millisecond):
 		}

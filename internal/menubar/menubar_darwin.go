@@ -895,73 +895,84 @@ func Run(cfg *config.AppConfig, mgr *core.Manager, client *api.Client) error {
 						mAutoOptimize.SetTitle("⏳ Optimizing...")
 						defer mAutoOptimize.SetTitle("⚡ Auto Optimize")
 
-						liveCfg, err := client.GetConfigs()
-						if err != nil {
-							return
-						}
-						proxies, err := client.GetProxies()
-						if err != nil {
-							return
-						}
-						rules, _ := client.GetRules()
-						var conns []api.ConnectionItem
-						if cs, cErr := client.GetConnections(); cErr == nil && cs != nil {
-							conns = cs.Connections
-						}
 						mu.Lock()
 						exIP := latestExitIP
+						port := cfg.MixedPort
 						mu.Unlock()
 
-						rep := diag.Analyze(liveCfg.Mode, rules, proxies, conns, exIP)
-						plan := diag.BuildOptimizePlan(rep, proxies)
+						optCtx, optCancel := context.WithTimeout(ctx, 45*time.Second)
+						defer optCancel()
 
-						changed := false
-						for _, act := range plan.PinActions {
-							if client.SelectProxy(act.Group, act.Node) == nil {
-								changed = true
-							}
-						}
-						for _, act := range plan.AlignActions {
-							if client.SelectProxy(act.Group, act.Node) == nil {
-								changed = true
-							}
-						}
-						if plan.NeedCleanerNode {
-							pName, _, _ := classifyGroups(proxies)
-							if pName != "" {
-								cands := diag.CandidateCleanNodes(pName, proxies, nil)
-								if ranked := diag.RankNodesForAI(client, cands, 8); len(ranked) > 0 {
-									if client.SelectProxy(pName, ranked[0].Node) == nil {
-										changed = true
+						_, _ = diag.RunAutoOptimize(optCtx, diag.OptimizeOptions{
+							Client:    client,
+							MixedPort: port,
+							ExitIP:    exIP,
+							VerifyAI:  true,
+							AddRules: func(newRules []string) (int, error) {
+								if mgr == nil {
+									return 0, nil
+								}
+								mu.Lock()
+								defer mu.Unlock()
+								existing := make(map[string]bool, len(cfg.CustomRules))
+								for _, r := range cfg.CustomRules {
+									existing[r] = true
+								}
+								var prepended []string
+								for _, r := range newRules {
+									if !existing[r] {
+										prepended = append(prepended, r)
+										existing[r] = true
 									}
 								}
-							}
-						}
-						if plan.CloseConnections || changed {
-							_ = client.CloseAllConnections()
-							_ = client.FlushFakeIP()
-						}
+								if len(prepended) == 0 {
+									return 0, nil
+								}
+								cfg.CustomRules = append(prepended, cfg.CustomRules...)
+								cfg.TunEnabled = tunOn
+								if err := config.Save(mgr.Paths, cfg); err != nil {
+									return 0, err
+								}
+								if err := config.BuildRuntimeConfig(mgr.Paths, cfg); err != nil {
+									return 0, err
+								}
+								if err := client.ReloadConfig(mgr.Paths.RuntimeFile); err != nil {
+									return 0, err
+								}
+								return len(prepended), nil
+							},
+						})
 						refreshState()
 						refreshExitIP()
 					}()
 
 				case <-mUpdateSub.ClickedCh:
 					go func() {
-						if mgr == nil || cfg.ActiveProfile == "" {
+						if mgr == nil {
 							return
 						}
-						meta, ok := cfg.Profiles[cfg.ActiveProfile]
-						if !ok || meta.URL == "" {
+						mu.Lock()
+						activeProf := cfg.ActiveProfile
+						meta, ok := cfg.Profiles[activeProf]
+						port := cfg.MixedPort
+						isOnline := online
+						mu.Unlock()
+						if activeProf == "" || !ok || meta.URL == "" {
 							return
 						}
 						setStatusAppearance("Updating Subscription...", 2)
-						if newMeta, err := config.FetchProfile(mgr.Paths, cfg.ActiveProfile, meta.URL); err == nil {
-							cfg.Profiles[cfg.ActiveProfile] = newMeta
+						newMeta, err := config.FetchProfile(mgr.Paths, activeProf, meta.URL)
+						if err != nil && isOnline && port > 0 {
+							newMeta, err = config.FetchProfileWithProxy(mgr.Paths, activeProf, meta.URL, port)
+						}
+						if err == nil {
 							mu.Lock()
+							cfg.Profiles[activeProf] = newMeta
 							cfg.TunEnabled = tunOn
-							mu.Unlock()
 							_ = config.Save(mgr.Paths, cfg)
-							if config.BuildRuntimeConfig(mgr.Paths, cfg) == nil {
+							buildErr := config.BuildRuntimeConfig(mgr.Paths, cfg)
+							mu.Unlock()
+							if buildErr == nil {
 								_ = client.ReloadConfig(mgr.Paths.RuntimeFile)
 							}
 						}
@@ -1054,16 +1065,7 @@ func classifyGroups(proxies map[string]api.ProxyInfo) (string, api.ProxyInfo, []
 	}
 	sort.Strings(selectors)
 
-	primaryName := ""
-	for _, name := range selectors {
-		if strings.Contains(name, "节点选择") || strings.EqualFold(name, "PROXY") || strings.EqualFold(name, "Proxy") {
-			primaryName = name
-			break
-		}
-	}
-	if primaryName == "" && len(selectors) > 0 {
-		primaryName = selectors[0]
-	}
+	primaryName := diag.FindPrimarySelector(proxies)
 
 	var others []string
 	for _, name := range selectors {

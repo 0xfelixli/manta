@@ -1,10 +1,12 @@
 package diag
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/0xfelixli/manta/internal/api"
 )
@@ -711,6 +713,19 @@ func CandidateCleanNodes(primaryGroup string, proxies map[string]api.ProxyInfo, 
 	return out
 }
 
+func isInfoNode(name string) bool {
+	lower := strings.ToLower(name)
+	for _, kw := range []string{
+		"剩余", "到期", "套餐", "官网", "重置", "流量", "网址", "邀请", "过期",
+		"自动", "均衡", "故障", "url-test", "fallback", "loadbalance",
+	} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
 // ClassifyIPRisk checks if an exit IP belongs to a well-known cloud/datacenter ISP.
 func ClassifyIPRisk(info *api.ExitIPInfo) *IPRiskInfo {
 	if info == nil || info.IP == "" {
@@ -843,9 +858,10 @@ func RankNodesForAI(client *api.Client, candidates []string, maxScreen int) []No
 		ms   int
 	}
 	var (
-		mu    sync.Mutex
-		wg    sync.WaitGroup
-		alive []baseRes
+		mu       sync.Mutex
+		wg       sync.WaitGroup
+		alive    []baseRes
+		allAlive []baseRes
 	)
 	sem := make(chan struct{}, 8)
 	for _, c := range candidates {
@@ -855,15 +871,21 @@ func RankNodesForAI(client *api.Client, candidates []string, maxScreen int) []No
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			ms, err := client.TestDelay(name, "http://www.gstatic.com/generate_204", 2500)
-			if err == nil && ms > 0 && ms < 1500 {
+			if err == nil && ms > 0 {
 				mu.Lock()
-				alive = append(alive, baseRes{node: name, ms: ms})
+				allAlive = append(allAlive, baseRes{node: name, ms: ms})
+				if ms < 1500 {
+					alive = append(alive, baseRes{node: name, ms: ms})
+				}
 				mu.Unlock()
 			}
 		}(c)
 	}
 	wg.Wait()
 
+	if len(alive) == 0 {
+		alive = allAlive
+	}
 	if len(alive) == 0 {
 		return nil
 	}
@@ -904,4 +926,396 @@ func RankNodesForAI(client *api.Client, candidates []string, maxScreen int) []No
 		return li < lj
 	})
 	return scored
+}
+
+// FindPrimarySelector locates the main manual Selector proxy group.
+func FindPrimarySelector(proxies map[string]api.ProxyInfo) string {
+	var selectors []string
+	for name, p := range proxies {
+		if p.Type == "Selector" && name != "GLOBAL" {
+			selectors = append(selectors, name)
+		}
+	}
+	sort.Strings(selectors)
+	for _, name := range selectors {
+		if strings.Contains(name, "节点选择") || strings.EqualFold(name, "PROXY") || strings.EqualFold(name, "Proxy") {
+			return name
+		}
+	}
+	if len(selectors) > 0 {
+		return selectors[0]
+	}
+	return ""
+}
+
+// UnlockProbeFunc tests live AI reachability through the local proxy port.
+type UnlockProbeFunc func(ctx context.Context, mixedPort int) *api.AIUnlockReport
+
+// SelectAndVerifyAINode ranks candidates and verifies the chosen node with a live Location/status check
+// (falling back across top 3 candidates if a node redirects to Google /sorry CAPTCHA or returns 403).
+func SelectAndVerifyAINode(
+	ctx context.Context,
+	client *api.Client,
+	mixedPort int,
+	groupName string,
+	sharedGroups []string,
+	candidates []string,
+) (*NodeAIScore, *api.AIUnlockReport, int, error) {
+	return SelectAndVerifyAINodeWithProbe(ctx, client, mixedPort, groupName, sharedGroups, candidates, api.ProbeAIUnlock)
+}
+
+// SelectAndVerifyAINodeWithProbe is the testable core of SelectAndVerifyAINode with an injectable probe function.
+func SelectAndVerifyAINodeWithProbe(
+	ctx context.Context,
+	client *api.Client,
+	mixedPort int,
+	groupName string,
+	sharedGroups []string,
+	candidates []string,
+	probeFn UnlockProbeFunc,
+) (*NodeAIScore, *api.AIUnlockReport, int, error) {
+	ranked := RankNodesForAI(client, candidates, 8)
+	if len(ranked) == 0 {
+		return nil, nil, 0, fmt.Errorf("all %d candidate nodes timed out", len(candidates))
+	}
+
+	proxies, _ := client.GetProxies()
+	applySwitch := func(node string) error {
+		if err := client.SelectProxy(groupName, node); err != nil {
+			return err
+		}
+		for _, sg := range sharedGroups {
+			if sg == groupName {
+				continue
+			}
+			if sp, ok := proxies[sg]; ok && sliceContains(sp.All, node) {
+				_ = client.SelectProxy(sg, node)
+			}
+		}
+		_ = client.CloseAllConnections()
+		_ = client.FlushFakeIP()
+		return nil
+	}
+
+	maxAttempts := 3
+	if len(ranked) < maxAttempts {
+		maxAttempts = len(ranked)
+	}
+
+	var (
+		bestCand    *NodeAIScore
+		bestUnlock  *api.AIUnlockReport
+		bestBlocked = 999
+		attempts    int
+		currentNode string
+	)
+
+	for i := 0; i < maxAttempts; i++ {
+		if ctx.Err() != nil {
+			break
+		}
+		cand := ranked[i]
+		attempts++
+		if err := applySwitch(cand.Node); err != nil {
+			continue
+		}
+		currentNode = cand.Node
+		if mixedPort <= 0 || probeFn == nil {
+			c := cand
+			return &c, nil, attempts, nil
+		}
+
+		verifyCtx, cancel := context.WithTimeout(ctx, 7*time.Second)
+		unlockRep := probeFn(verifyCtx, mixedPort)
+		cancel()
+
+		if unlockRep != nil && unlockRep.AllAvailable() {
+			c := cand
+			return &c, unlockRep, attempts, nil
+		}
+
+		blocked := 3
+		if unlockRep != nil {
+			blocked = unlockRep.BlockedCount()
+		}
+		if bestCand == nil || blocked < bestBlocked {
+			c := cand
+			bestCand = &c
+			bestUnlock = unlockRep
+			bestBlocked = blocked
+		}
+	}
+
+	if bestCand == nil {
+		c := ranked[0]
+		if currentNode != c.Node {
+			_ = applySwitch(c.Node)
+		}
+		return &c, nil, attempts, nil
+	}
+	if currentNode != bestCand.Node {
+		_ = applySwitch(bestCand.Node)
+	}
+	return bestCand, bestUnlock, attempts, nil
+}
+
+// OptimizeOptions configures RunAutoOptimize for CLI, TUI, and Menu Bar callers.
+type OptimizeOptions struct {
+	Client        *api.Client
+	MixedPort     int
+	Mode          string
+	Proxies       map[string]api.ProxyInfo
+	Rules         []api.RuleItem
+	Connections   []api.ConnectionItem
+	ExitIP        *api.ExitIPInfo
+	AIUnlock      *api.AIUnlockReport
+	IPRotating    bool
+	ForceSwitchAI bool
+	VerifyAI      bool
+	// AddRules persists custom rules and reloads mihomo; returns the number of newly added rules.
+	AddRules    func(rules []string) (int, error)
+	ProbeUnlock UnlockProbeFunc
+	FetchExitIP func(mixedPort int) (*api.ExitIPInfo, error)
+}
+
+// OptimizeResult summarizes one-shot optimization output for `manta optimize --json`, TUI, and Menu Bar.
+type OptimizeResult struct {
+	Healthy           bool                `json:"healthy"`
+	Actions           []string            `json:"actions"`
+	StaleConnsCleared int                 `json:"stale_conns_cleared"`
+	PinnedGroups      int                 `json:"pinned_groups"`
+	AlignedGroups     int                 `json:"aligned_groups"`
+	RulesAdded        int                 `json:"rules_added"`
+	PrimaryGroup      string              `json:"primary_group,omitempty"`
+	SelectedNode      string              `json:"selected_node,omitempty"`
+	SelectedScore     *NodeAIScore        `json:"selected_score,omitempty"`
+	VerifiedAttempts  int                 `json:"verified_attempts,omitempty"`
+	ExitIP            *api.ExitIPInfo     `json:"exit_ip,omitempty"`
+	AIUnlock          *api.AIUnlockReport `json:"ai_unlock,omitempty"`
+}
+
+// RunAutoOptimize runs the unified remediation pipeline: analyze routing/groups/IP risk,
+// pin dynamic groups, align split groups, persist missing rules, switch & live-verify an AI-clean node
+// when needed, and flush stale connections + Fake-IP DNS cache.
+func RunAutoOptimize(ctx context.Context, opts OptimizeOptions) (*OptimizeResult, error) {
+	if opts.Client == nil {
+		return nil, fmt.Errorf("api client is required")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	probeFn := opts.ProbeUnlock
+	if probeFn == nil && opts.VerifyAI && opts.MixedPort > 0 {
+		probeFn = api.ProbeAIUnlock
+	}
+	fetchIPFn := opts.FetchExitIP
+	if fetchIPFn == nil && opts.MixedPort > 0 {
+		fetchIPFn = api.FetchExitIP
+	}
+
+	mode := opts.Mode
+	if mode == "" {
+		liveCfg, err := opts.Client.GetConfigs()
+		if err != nil {
+			return nil, fmt.Errorf("read controller config: %w", err)
+		}
+		mode = liveCfg.Mode
+	}
+
+	proxies := opts.Proxies
+	if len(proxies) == 0 {
+		p, err := opts.Client.GetProxies()
+		if err != nil {
+			return nil, fmt.Errorf("read proxies: %w", err)
+		}
+		proxies = p
+	} else {
+		copied := make(map[string]api.ProxyInfo, len(proxies))
+		for k, v := range proxies {
+			copied[k] = v
+		}
+		proxies = copied
+	}
+
+	rules := opts.Rules
+	if rules == nil {
+		if r, err := opts.Client.GetRules(); err == nil {
+			rules = r
+		}
+	}
+
+	conns := opts.Connections
+	if conns == nil {
+		if cs, err := opts.Client.GetConnections(); err == nil && cs != nil {
+			conns = cs.Connections
+		}
+	}
+
+	exitIP := opts.ExitIP
+	if exitIP == nil && fetchIPFn != nil && opts.MixedPort > 0 {
+		if info, err := fetchIPFn(opts.MixedPort); err == nil {
+			exitIP = info
+		}
+	}
+
+	rep := Analyze(mode, rules, proxies, conns, exitIP)
+	plan := BuildOptimizePlan(rep, proxies)
+
+	res := &OptimizeResult{
+		Actions: []string{},
+		ExitIP:  exitIP,
+	}
+	changed := false
+
+	// 1. Pin dynamic groups (LoadBalance / URLTest) to their current leaf node.
+	if len(plan.PinActions) > 0 {
+		for _, act := range plan.PinActions {
+			if err := opts.Client.SelectProxy(act.Group, act.Node); err == nil {
+				res.PinnedGroups++
+				if p, ok := proxies[act.Group]; ok {
+					p.Now = act.Node
+					proxies[act.Group] = p
+				}
+			}
+		}
+		if res.PinnedGroups > 0 {
+			changed = true
+			res.Actions = append(res.Actions, fmt.Sprintf("pinned %d dynamic group(s)", res.PinnedGroups))
+		}
+	}
+
+	// 2. Align split-routing Selector groups onto a shared node.
+	if len(plan.AlignActions) > 0 {
+		for _, act := range plan.AlignActions {
+			if err := opts.Client.SelectProxy(act.Group, act.Node); err == nil {
+				res.AlignedGroups++
+				if p, ok := proxies[act.Group]; ok {
+					p.Now = act.Node
+					proxies[act.Group] = p
+				}
+			}
+		}
+		if res.AlignedGroups > 0 {
+			changed = true
+			res.Actions = append(res.Actions, fmt.Sprintf("aligned %d split group(s)", res.AlignedGroups))
+		}
+	}
+
+	// 3. Persist suggested custom rules when groups cannot be aligned directly.
+	if len(plan.RuleActions) > 0 && opts.AddRules != nil {
+		if added, err := opts.AddRules(plan.RuleActions); err == nil && added > 0 {
+			res.RulesAdded = added
+			changed = true
+			res.Actions = append(res.Actions, fmt.Sprintf("added %d custom rule(s)", added))
+		}
+	}
+
+	// 4. Probe current AI unlock status if requested and not already supplied.
+	aiUnlock := opts.AIUnlock
+	if aiUnlock == nil && opts.VerifyAI && probeFn != nil && opts.MixedPort > 0 && !opts.ForceSwitchAI && !opts.IPRotating && !plan.NeedCleanerNode {
+		if changed || plan.CloseConnections {
+			_ = opts.Client.CloseAllConnections()
+			_ = opts.Client.FlushFakeIP()
+		}
+		probeCtx, cancel := context.WithTimeout(ctx, 7*time.Second)
+		aiUnlock = probeFn(probeCtx, opts.MixedPort)
+		cancel()
+	}
+	res.AIUnlock = aiUnlock
+
+	// 5. Switch & live-verify a clean AI node if needed.
+	needSwitch := opts.ForceSwitchAI || opts.IPRotating || plan.NeedCleanerNode || (aiUnlock != nil && aiUnlock.BlockedCount() > 0)
+	switchedNode := false
+	if needSwitch {
+		primary := FindPrimarySelector(proxies)
+		if primary != "" {
+			res.PrimaryGroup = primary
+			sharedSet := make(map[string]bool)
+			var shared []string
+			if rep != nil {
+				for _, s := range rep.SplitIssues {
+					for _, r := range s.Routes {
+						if p, ok := proxies[r.TopGroup]; ok && p.Type == "Selector" && !sharedSet[r.TopGroup] {
+							sharedSet[r.TopGroup] = true
+							shared = append(shared, r.TopGroup)
+						}
+					}
+				}
+			}
+			cands := CandidateCleanNodes(primary, proxies, shared)
+			if len(cands) == 0 {
+				if pg, ok := proxies[primary]; ok {
+					for _, n := range pg.All {
+						if isBuiltinTarget(n) || isInfoNode(n) {
+							continue
+						}
+						if p, exists := proxies[n]; exists && (p.Type == "Selector" || isDynamicGroupType(p.Type)) {
+							continue
+						}
+						cands = append(cands, n)
+					}
+				}
+			}
+
+			verifyPort := 0
+			var verifyProbe UnlockProbeFunc
+			if opts.VerifyAI && opts.MixedPort > 0 && probeFn != nil {
+				verifyPort = opts.MixedPort
+				verifyProbe = probeFn
+			}
+			if len(cands) > 0 {
+				chosen, verifiedUnlock, attempts, err := SelectAndVerifyAINodeWithProbe(
+					ctx,
+					opts.Client,
+					verifyPort,
+					primary,
+					shared,
+					cands,
+					verifyProbe,
+				)
+				if err == nil && chosen != nil {
+					switchedNode = true
+					changed = true
+					res.SelectedNode = chosen.Node
+					res.SelectedScore = chosen
+					res.VerifiedAttempts = attempts
+					if verifiedUnlock != nil {
+						res.AIUnlock = verifiedUnlock
+					}
+					ms := chosen.AvgAIMs
+					if ms == 0 {
+						ms = chosen.BaseDelayMs
+					}
+					if chosen.Score > 0 {
+						res.Actions = append(res.Actions, fmt.Sprintf("switched %s → %s (%d/3 AI, %dms)", primary, chosen.Node, chosen.Score, ms))
+					} else {
+						res.Actions = append(res.Actions, fmt.Sprintf("switched %s → %s (%dms)", primary, chosen.Node, ms))
+					}
+				}
+			}
+		}
+	}
+
+	// 6. Flush stale connections and Fake-IP cache when anything changed or stale connections existed.
+	if plan.CloseConnections || changed {
+		if !switchedNode {
+			_ = opts.Client.CloseAllConnections()
+			_ = opts.Client.FlushFakeIP()
+		}
+		if rep != nil && rep.StaleConns > 0 {
+			res.StaleConnsCleared = rep.StaleConns
+			res.Actions = append([]string{fmt.Sprintf("cleared %d stale conn(s)", rep.StaleConns)}, res.Actions...)
+		}
+	}
+
+	// 7. Refresh exit IP after switching nodes.
+	if switchedNode && fetchIPFn != nil && opts.MixedPort > 0 {
+		if info, err := fetchIPFn(opts.MixedPort); err == nil {
+			res.ExitIP = info
+		}
+	}
+
+	res.Healthy = res.AIUnlock == nil || res.AIUnlock.AllAvailable()
+	return res, nil
 }
