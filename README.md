@@ -90,8 +90,8 @@ manta down
 | `manta tui` | Open the 5-tab interactive terminal dashboard (`Dashboard`, `Proxies`, `Profiles`, `Diagnostics`, `Settings`) |
 | `manta menubar [-d]` | Start the native macOS menu bar icon (`-d` runs detached in background) |
 | `manta sub add / ls / use / update / rm` | Manage Clash YAML subscriptions (`--proxy` to fetch via local proxy) and inspect traffic quota & expiration |
-| `manta node ls / test / use` | Inspect groups, benchmark node latency (`--json`), and switch nodes |
-| `manta node best [group] [--region CC] [--for ai]` | Auto-benchmark and switch to the fastest (or highest AI-unlock) healthy node (`--json`) |
+| `manta node ls / test / speed / use` | Inspect groups, benchmark node latency or real download speed (`MB/s`, `--switch`), and switch nodes |
+| `manta node best [group] [--region CC] [--by speed \| --for ai]` | Auto-benchmark and switch to the lowest-latency, highest-download-speed, or cleanest AI-unlock node (`--json`) |
 | `manta rule ls / add / rm` | Manage persistent high-priority custom routing rules (`DOMAIN-SUFFIX,...`) |
 | `manta conn ls / close-all` | List active connections (`--json`) or close all connections & flush Fake-IP |
 | `manta autostart [on\|off\|status]` | Manage macOS Launch at Login (`~/Library/LaunchAgents`) |

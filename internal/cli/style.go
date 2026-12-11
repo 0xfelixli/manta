@@ -58,3 +58,18 @@ func renderDelayCLI(ms int) string {
 		return cliOffline.Render(fmt.Sprintf("▪▫▫ %5dms", ms))
 	}
 }
+
+func renderSpeedCLI(mbPerSec float64, ok bool) string {
+	if !ok || mbPerSec <= 0 {
+		return cliOffline.Render("▫▫▫  failed")
+	}
+	label := fmt.Sprintf("%6.2f MB/s", mbPerSec)
+	switch {
+	case mbPerSec >= 10:
+		return cliOnline.Render("▪▪▪ " + label)
+	case mbPerSec >= 3:
+		return cliWarn.Render("▪▪▫ " + label)
+	default:
+		return cliOffline.Render("▪▫▫ " + label)
+	}
+}

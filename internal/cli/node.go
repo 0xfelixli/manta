@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/signal"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -17,16 +19,42 @@ import (
 )
 
 var (
-	nodeJSON       bool
-	nodeBestRegion string
-	nodeBestFor    string
+	nodeJSON        bool
+	nodeBestRegion  string
+	nodeBestFor     string
+	nodeBestBy      string
+	nodeBestTop     int
+	nodeBestSizeMB  int
+	nodeBestTimeout int
+	nodeBestURL     string
+
+	nodeSpeedRegion  string
+	nodeSpeedTop     int
+	nodeSpeedSizeMB  int
+	nodeSpeedTimeout int
+	nodeSpeedURL     string
+	nodeSpeedSwitch  bool
 )
 
 func init() {
 	nodeCmd.PersistentFlags().BoolVar(&nodeJSON, "json", false, "Output results as structured JSON")
+
 	nodeBestCmd.Flags().StringVarP(&nodeBestRegion, "region", "r", "", "Filter candidate nodes by region (e.g. JP, SG, US, HK, TW)")
-	nodeBestCmd.Flags().StringVar(&nodeBestFor, "for", "", "Optimize selection for a workload (e.g. ai)")
-	nodeCmd.AddCommand(nodeListCmd, nodeUseCmd, nodeTestCmd, nodeBestCmd)
+	nodeBestCmd.Flags().StringVar(&nodeBestFor, "for", "", "Optimize selection for a workload (e.g. ai, download)")
+	nodeBestCmd.Flags().StringVar(&nodeBestBy, "by", "latency", "Selection metric: latency or speed (real download throughput)")
+	nodeBestCmd.Flags().IntVarP(&nodeBestTop, "top", "n", diag.DefaultSpeedTopN, "Lowest-latency candidates to download-test when --by speed (0 = all alive)")
+	nodeBestCmd.Flags().IntVar(&nodeBestSizeMB, "size", 10, "Download test payload size per node in MB when --by speed")
+	nodeBestCmd.Flags().IntVar(&nodeBestTimeout, "timeout", 5, "Max download test duration per node in seconds when --by speed")
+	nodeBestCmd.Flags().StringVar(&nodeBestURL, "url", "", "Custom download test URL when --by speed")
+
+	nodeSpeedCmd.Flags().StringVarP(&nodeSpeedRegion, "region", "r", "", "Filter candidate nodes by region (e.g. JP, SG, US, HK, TW)")
+	nodeSpeedCmd.Flags().IntVarP(&nodeSpeedTop, "top", "n", diag.DefaultSpeedTopN, "Lowest-latency alive candidates to download-test (0 = all alive)")
+	nodeSpeedCmd.Flags().IntVar(&nodeSpeedSizeMB, "size", 10, "Download test payload size per node in MB")
+	nodeSpeedCmd.Flags().IntVar(&nodeSpeedTimeout, "timeout", 5, "Max download test duration per node in seconds")
+	nodeSpeedCmd.Flags().StringVar(&nodeSpeedURL, "url", "", "Custom download test URL (defaults to Cloudflare speedtest)")
+	nodeSpeedCmd.Flags().BoolVarP(&nodeSpeedSwitch, "switch", "s", false, "Automatically switch the group to the fastest download node")
+
+	nodeCmd.AddCommand(nodeListCmd, nodeUseCmd, nodeTestCmd, nodeSpeedCmd, nodeBestCmd)
 	rootCmd.AddCommand(nodeCmd, modeCmd)
 }
 
@@ -255,9 +283,210 @@ var nodeTestCmd = &cobra.Command{
 	},
 }
 
+func resolveSelectorCandidates(proxies map[string]api.ProxyInfo, args []string, region string) (string, api.ProxyInfo, []string, error) {
+	groupName := ""
+	if len(args) == 1 {
+		groupName = args[0]
+	} else {
+		groupName = diag.FindPrimarySelector(proxies)
+	}
+	group, ok := proxies[groupName]
+	if !ok {
+		return "", api.ProxyInfo{}, nil, fmt.Errorf("selector group %q not found", groupName)
+	}
+	if group.Type != "Selector" {
+		return "", api.ProxyInfo{}, nil, fmt.Errorf("group %q (%s) is not a manual Selector group", groupName, group.Type)
+	}
+
+	var candidates []string
+	for _, n := range group.All {
+		if n == "DIRECT" || n == "REJECT" {
+			continue
+		}
+		if p, exists := proxies[n]; exists && (p.Type == "Selector" || p.Type == "URLTest" || p.Type == "Fallback" || p.Type == "LoadBalance") {
+			continue
+		}
+		if region != "" && !matchesRegion(n, region) {
+			continue
+		}
+		candidates = append(candidates, n)
+	}
+	if len(candidates) == 0 {
+		return "", api.ProxyInfo{}, nil, fmt.Errorf("no candidate nodes matched in group %q (region=%q)", groupName, region)
+	}
+	return groupName, group, candidates, nil
+}
+
+func runSpeedBenchmarkCLI(
+	client *api.Client,
+	mixedPort int,
+	groupName string,
+	currentNode string,
+	candidates []string,
+	topN int,
+	sizeMB int,
+	timeoutSec int,
+	customURL string,
+	switchBest bool,
+) error {
+	if sizeMB <= 0 {
+		sizeMB = 10
+	}
+	if timeoutSec <= 0 {
+		timeoutSec = 5
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if !nodeJSON {
+		topLabel := fmt.Sprintf("top %d", topN)
+		if topN <= 0 {
+			topLabel = "all alive"
+		}
+		fmt.Printf("%s Screening %d nodes in %s by latency, then download-testing %s (%d MB / %ds max)...\n",
+			cliAccent.Render("⚡"),
+			len(candidates),
+			cliVal.Render(groupName),
+			topLabel,
+			sizeMB,
+			timeoutSec,
+		)
+	}
+
+	report, err := diag.BenchmarkDownloadSpeed(ctx, diag.SpeedBenchmarkOptions{
+		Client:     client,
+		MixedPort:  mixedPort,
+		GroupName:  groupName,
+		Candidates: candidates,
+		TopN:       topN,
+		MaxBytes:   int64(sizeMB) * 1024 * 1024,
+		Timeout:    time.Duration(timeoutSec) * time.Second,
+		URL:        customURL,
+		SwitchBest: switchBest,
+		OnProgress: func(idx, total int, r diag.NodeSpeedResult) {
+			if nodeJSON {
+				return
+			}
+			if r.OK {
+				fmt.Printf("  [%d/%d] %-34s %s  %s  %s\n",
+					idx,
+					total,
+					r.Node,
+					renderSpeedCLI(r.MBPerSec, true),
+					cliMuted.Render(fmt.Sprintf("(%5.1f Mbps)", r.Mbps)),
+					renderDelayCLI(r.DelayMs),
+				)
+			} else {
+				fmt.Printf("  [%d/%d] %-34s %s  %s\n",
+					idx,
+					total,
+					r.Node,
+					renderSpeedCLI(0, false),
+					cliMuted.Render(r.Err),
+				)
+			}
+		},
+	})
+	if err != nil {
+		return err
+	}
+
+	if nodeJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(report)
+	}
+
+	fmt.Println()
+	fmt.Printf("%s\n", cliVal.Render("Download Speed Ranking"))
+	for i, r := range report.Results {
+		mark := "  "
+		if report.Switched && report.Best != nil && r.Node == report.Best.Node {
+			mark = cliOnline.Render("● ")
+		} else if !report.Switched && r.Node == currentNode {
+			mark = cliOnline.Render("● ")
+		}
+		if r.OK {
+			dlMB := float64(r.BytesRead) / (1024 * 1024)
+			fmt.Printf("%s#%d %-34s %s  %s  %s  %s\n",
+				mark,
+				i+1,
+				r.Node,
+				renderSpeedCLI(r.MBPerSec, true),
+				cliMuted.Render(fmt.Sprintf("(%5.1f Mbps)", r.Mbps)),
+				renderDelayCLI(r.DelayMs),
+				cliMuted.Render(fmt.Sprintf("%.1f MB / %.1fs", dlMB, float64(r.DurationMs)/1000.0)),
+			)
+		} else {
+			fmt.Printf("%s#%d %-34s %s  %s\n",
+				mark,
+				i+1,
+				r.Node,
+				renderSpeedCLI(0, false),
+				cliMuted.Render(r.Err),
+			)
+		}
+	}
+
+	fmt.Println()
+	if report.Switched && report.Best != nil {
+		fmt.Printf("%s Switched %s → %s (%s • %.1f Mbps • %s)\n",
+			cliOnline.Render("✓"),
+			cliAccent.Render(groupName),
+			cliVal.Render(report.Best.Node),
+			renderSpeedCLI(report.Best.MBPerSec, true),
+			report.Best.Mbps,
+			renderDelayCLI(report.Best.DelayMs),
+		)
+	} else if report.Best != nil {
+		fmt.Printf("%s Fastest download: %s (%s • %.1f Mbps) — run with %s or %s to switch\n",
+			cliOnline.Render("✓"),
+			cliVal.Render(report.Best.Node),
+			renderSpeedCLI(report.Best.MBPerSec, true),
+			report.Best.Mbps,
+			cliAccent.Render("--switch"),
+			cliAccent.Render("manta node best --by speed"),
+		)
+	}
+	return nil
+}
+
+var nodeSpeedCmd = &cobra.Command{
+	Use:               "speed [group]",
+	Short:             "Measure real download speed (MB/s) of top candidate nodes (optional --switch)",
+	Args:              cobra.MaximumNArgs(1),
+	ValidArgsFunction: completeGroupNames,
+	RunE: func(cmd *cobra.Command, args []string) error {
+		_, cfg, _, client, err := loadContext()
+		if err != nil {
+			return err
+		}
+		proxies, err := client.GetProxies()
+		if err != nil {
+			return err
+		}
+		groupName, group, candidates, err := resolveSelectorCandidates(proxies, args, nodeSpeedRegion)
+		if err != nil {
+			return err
+		}
+		return runSpeedBenchmarkCLI(
+			client,
+			cfg.MixedPort,
+			groupName,
+			group.Now,
+			candidates,
+			nodeSpeedTop,
+			nodeSpeedSizeMB,
+			nodeSpeedTimeout,
+			nodeSpeedURL,
+			nodeSpeedSwitch,
+		)
+	},
+}
+
 var nodeBestCmd = &cobra.Command{
 	Use:               "best [group]",
-	Short:             "Benchmark nodes and automatically switch to the fastest node (optional --region filter)",
+	Short:             "Benchmark nodes and switch to the fastest by latency or download speed (--by speed)",
 	Args:              cobra.MaximumNArgs(1),
 	ValidArgsFunction: completeGroupNames,
 	RunE: func(cmd *cobra.Command, args []string) error {
@@ -270,38 +499,32 @@ var nodeBestCmd = &cobra.Command{
 			return err
 		}
 
-		groupName := ""
-		if len(args) == 1 {
-			groupName = args[0]
-		} else {
-			groupName = diag.FindPrimarySelector(proxies)
-		}
-		group, ok := proxies[groupName]
-		if !ok {
-			return fmt.Errorf("selector group %q not found", groupName)
-		}
-		if group.Type != "Selector" {
-			return fmt.Errorf("group %q (%s) is not a manual Selector group", groupName, group.Type)
+		groupName, group, candidates, err := resolveSelectorCandidates(proxies, args, nodeBestRegion)
+		if err != nil {
+			return err
 		}
 
-		var candidates []string
-		for _, n := range group.All {
-			if n == "DIRECT" || n == "REJECT" {
-				continue
-			}
-			if p, exists := proxies[n]; exists && (p.Type == "Selector" || p.Type == "URLTest" || p.Type == "Fallback" || p.Type == "LoadBalance") {
-				continue
-			}
-			if nodeBestRegion != "" && !matchesRegion(n, nodeBestRegion) {
-				continue
-			}
-			candidates = append(candidates, n)
+		by := strings.ToLower(strings.TrimSpace(nodeBestBy))
+		forMode := strings.ToLower(strings.TrimSpace(nodeBestFor))
+		if by == "speed" || by == "download" || forMode == "download" || forMode == "speed" {
+			return runSpeedBenchmarkCLI(
+				client,
+				cfg.MixedPort,
+				groupName,
+				group.Now,
+				candidates,
+				nodeBestTop,
+				nodeBestSizeMB,
+				nodeBestTimeout,
+				nodeBestURL,
+				true,
+			)
 		}
-		if len(candidates) == 0 {
-			return fmt.Errorf("no candidate nodes matched in group %q (region=%q)", groupName, nodeBestRegion)
+		if by != "" && by != "latency" {
+			return fmt.Errorf("invalid --by value %q (expected latency or speed)", nodeBestBy)
 		}
 
-		if strings.EqualFold(strings.TrimSpace(nodeBestFor), "ai") {
+		if forMode == "ai" {
 			ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 			defer cancel()
 			top, unlockRep, attempts, err := diag.SelectAndVerifyAINode(ctx, client, cfg.MixedPort, groupName, nil, candidates)

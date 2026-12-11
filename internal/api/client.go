@@ -15,29 +15,18 @@ import (
 	"time"
 )
 
-var (
-	proxyTransportMu sync.Mutex
-	proxyTransports  = make(map[int]*http.Transport)
-)
-
-func getProxyTransport(mixedPort int) (*http.Transport, error) {
-	proxyTransportMu.Lock()
-	defer proxyTransportMu.Unlock()
-	if tr, ok := proxyTransports[mixedPort]; ok {
-		return tr, nil
-	}
+// newFreshProxyTransport creates a non-keepalive HTTP transport routed through manta's local proxy.
+// Disabling Keep-Alives guarantees every request opens a fresh TCP connection through mihomo,
+// preventing stale results from idle connections pinned to a previously selected node.
+func newFreshProxyTransport(mixedPort int) (*http.Transport, error) {
 	proxyURL, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", mixedPort))
 	if err != nil {
 		return nil, err
 	}
-	tr := &http.Transport{
-		Proxy:               http.ProxyURL(proxyURL),
-		MaxIdleConns:        16,
-		MaxIdleConnsPerHost: 8,
-		IdleConnTimeout:     60 * time.Second,
-	}
-	proxyTransports[mixedPort] = tr
-	return tr, nil
+	return &http.Transport{
+		Proxy:             http.ProxyURL(proxyURL),
+		DisableKeepAlives: true,
+	}, nil
 }
 
 // Client talks to mihomo's External Controller REST API.
@@ -256,12 +245,13 @@ func (c *Client) GetConnections() (*ConnectionsSummary, error) {
 }
 
 // FetchExitIP queries the current exit IP & geolocation via manta's local HTTP proxy
-// using concurrent Happy Eyeballs racing across multiple GeoIP endpoints and a pooled Transport.
+// using concurrent Happy Eyeballs racing across multiple GeoIP endpoints over fresh connections.
 func FetchExitIP(mixedPort int) (*ExitIPInfo, error) {
-	tr, err := getProxyTransport(mixedPort)
+	tr, err := newFreshProxyTransport(mixedPort)
 	if err != nil {
 		return nil, err
 	}
+	defer tr.CloseIdleConnections()
 	httpClient := &http.Client{
 		Timeout:   5 * time.Second,
 		Transport: tr,
@@ -283,6 +273,8 @@ func FetchExitIP(mixedPort int) (*ExitIPInfo, error) {
 			ch <- res{err: err}
 			return
 		}
+		req.Close = true
+		req.Header.Set("Cache-Control", "no-cache")
 		resp, err := httpClient.Do(req)
 		if err != nil {
 			ch <- res{err: err}
@@ -325,6 +317,8 @@ func FetchExitIP(mixedPort int) (*ExitIPInfo, error) {
 			ch <- res{err: err}
 			return
 		}
+		req.Close = true
+		req.Header.Set("Cache-Control", "no-cache")
 		resp, err := httpClient.Do(req)
 		if err != nil {
 			ch <- res{err: err}
@@ -444,15 +438,9 @@ func ProbeExitIPStability(ctx context.Context, mixedPort int, samples int) (*Exi
 	if samples <= 0 {
 		samples = 4
 	}
-	proxyURL, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", mixedPort))
+	tr, err := newFreshProxyTransport(mixedPort)
 	if err != nil {
 		return nil, err
-	}
-	// DisableKeepAlives ensures every sample establishes a fresh TCP/TLS connection
-	// rather than reusing a single pinned upstream socket.
-	tr := &http.Transport{
-		Proxy:             http.ProxyURL(proxyURL),
-		DisableKeepAlives: true,
 	}
 	defer tr.CloseIdleConnections()
 

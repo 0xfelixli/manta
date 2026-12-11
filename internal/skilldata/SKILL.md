@@ -55,9 +55,11 @@ Automatically benchmark all nodes in the primary selector group, switch to the l
 
 ```bash
 manta node best --json
+manta node best --by speed --json
 manta node best --for ai --json
 manta node best --region JP --json
 manta node best "🤖AI网站" --region US --json
+manta node speed --top 6 --switch --json
 ```
 
 ### 2. Route a Single Command Through Manta

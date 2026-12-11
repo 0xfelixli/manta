@@ -190,6 +190,7 @@ func Run(cfg *config.AppConfig, mgr *core.Manager, client *api.Client) error {
 
 		mPrimaryMenu := systray.AddMenuItem("Node: -", "")
 		mBestNode := mPrimaryMenu.AddSubMenuItem("⚡ Auto-Select Fastest", "Benchmark and switch to lowest-latency node")
+		mBestDownload := mPrimaryMenu.AddSubMenuItem("🚀 Fastest Download", "Measure real download speed of top nodes and switch to fastest")
 		mPrimaryMenu.AddSeparator()
 		primarySlots := make([]*nodeSlot, maxPrimaryNodes)
 		for i := 0; i < maxPrimaryNodes; i++ {
@@ -264,6 +265,9 @@ func Run(cfg *config.AppConfig, mgr *core.Manager, client *api.Client) error {
 			lastStatusIcon int
 			flapCount      int
 			flapPhase      int
+			lastRouteSig   string
+			exitIPGen      uint64
+			speedTesting   bool
 		)
 
 		stepWingFlap := func(active bool) {
@@ -397,11 +401,21 @@ func Run(cfg *config.AppConfig, mgr *core.Manager, client *api.Client) error {
 		}
 
 		refreshExitIP := func() {
-			info, err := api.FetchExitIP(cfg.MixedPort)
+			mu.Lock()
+			exitIPGen++
+			gen := exitIPGen
+			port := cfg.MixedPort
+			mu.Unlock()
+
+			info, err := api.FetchExitIP(port)
 			if err != nil {
 				return
 			}
 			mu.Lock()
+			if gen != exitIPGen {
+				mu.Unlock()
+				return
+			}
 			countryCode = info.CountryCode
 			exitIPStr = info.IP
 			latestExitIP = info
@@ -471,7 +485,7 @@ func Run(cfg *config.AppConfig, mgr *core.Manager, client *api.Client) error {
 			}
 		}
 
-		refreshState := func() {
+		refreshState := func() bool {
 			refreshQuota()
 
 			_, err := client.Version()
@@ -479,30 +493,41 @@ func Run(cfg *config.AppConfig, mgr *core.Manager, client *api.Client) error {
 				mu.Lock()
 				online = false
 				tunOn = false
+				lastRouteSig = ""
 				mu.Unlock()
 				updateStatusHeader()
 				setCheck(mTun, false)
 				updateTitle()
-				return
+				return false
 			}
 
 			liveCfg, err := client.GetConfigs()
 			if err != nil {
-				return
+				return false
 			}
 			proxies, err := client.GetProxies()
 			if err != nil {
-				return
+				return false
 			}
 
 			isSysOn := sysproxy.FastIsEnabled()
+			mode := strings.ToLower(liveCfg.Mode)
+			primaryName, primaryInfo, others := classifyGroups(proxies)
+			routeSig := buildRouteSignature(mode, primaryName, others, proxies)
 
 			mu.Lock()
+			wasOffline := !online
+			isSpeedTesting := speedTesting
+			routeChanged := lastRouteSig != "" && routeSig != lastRouteSig
 			online = true
 			tunOn = liveCfg.Tun.Enable
 			sysOn = isSysOn
 			allowLan = liveCfg.AllowLan
 			sortFast := sortBySpeed
+			primaryGroup = primaryName
+			if !isSpeedTesting {
+				lastRouteSig = routeSig
+			}
 			mu.Unlock()
 
 			updateStatusHeader()
@@ -510,16 +535,10 @@ func Run(cfg *config.AppConfig, mgr *core.Manager, client *api.Client) error {
 			setCheck(mSysProxy, isSysOn)
 			setCheck(mAllowLan, liveCfg.AllowLan)
 
-			mode := strings.ToLower(liveCfg.Mode)
 			setCheck(mModeRule, mode == "rule")
 			setCheck(mModeGlobal, mode == "global")
 			setCheck(mModeDirect, mode == "direct")
 			mMode.SetTitle(fmt.Sprintf("Mode: %s", titleCaseMode(mode)))
-
-			primaryName, primaryInfo, others := classifyGroups(proxies)
-			mu.Lock()
-			primaryGroup = primaryName
-			mu.Unlock()
 
 			if primaryName != "" {
 				nowDelay := latestDelay(proxies, primaryInfo.Now)
@@ -586,11 +605,17 @@ func Run(cfg *config.AppConfig, mgr *core.Manager, client *api.Client) error {
 			}
 
 			updateTitle()
+			if !isSpeedTesting && (wasOffline || routeChanged) {
+				go refreshExitIP()
+				return true
+			}
+			return false
 		}
 
 		go func() {
-			refreshState()
-			refreshExitIP()
+			if !refreshState() {
+				refreshExitIP()
+			}
 		}()
 
 		go func() {
@@ -646,8 +671,9 @@ func Run(cfg *config.AppConfig, mgr *core.Manager, client *api.Client) error {
 						mu.Unlock()
 						if g != "" && n != "" {
 							_ = client.SelectProxy(g, n)
-							refreshState()
-							go refreshExitIP()
+							if !refreshState() {
+								go refreshExitIP()
+							}
 						}
 					}
 				}
@@ -670,7 +696,9 @@ func Run(cfg *config.AppConfig, mgr *core.Manager, client *api.Client) error {
 							mu.Unlock()
 							if g != "" && n != "" {
 								_ = client.SelectProxy(g, n)
-								refreshState()
+								if !refreshState() {
+									go refreshExitIP()
+								}
 							}
 						}
 					}
@@ -812,7 +840,9 @@ func Run(cfg *config.AppConfig, mgr *core.Manager, client *api.Client) error {
 						cfg.Mode = "rule"
 						_ = config.Save(mgr.Paths, cfg)
 					}
-					refreshState()
+					if !refreshState() {
+						go refreshExitIP()
+					}
 
 				case <-mModeGlobal.ClickedCh:
 					_ = client.SetMode("global")
@@ -820,7 +850,9 @@ func Run(cfg *config.AppConfig, mgr *core.Manager, client *api.Client) error {
 						cfg.Mode = "global"
 						_ = config.Save(mgr.Paths, cfg)
 					}
-					refreshState()
+					if !refreshState() {
+						go refreshExitIP()
+					}
 
 				case <-mModeDirect.ClickedCh:
 					_ = client.SetMode("direct")
@@ -828,7 +860,9 @@ func Run(cfg *config.AppConfig, mgr *core.Manager, client *api.Client) error {
 						cfg.Mode = "direct"
 						_ = config.Save(mgr.Paths, cfg)
 					}
-					refreshState()
+					if !refreshState() {
+						go refreshExitIP()
+					}
 
 				case <-mBestNode.ClickedCh:
 					go func() {
@@ -871,10 +905,94 @@ func Run(cfg *config.AppConfig, mgr *core.Manager, client *api.Client) error {
 						bestNode, _ := benchmarkFastestNode(client, gInfo.All)
 						if bestNode != "" {
 							_ = client.SelectProxy(gName, bestNode)
-							refreshState()
-							refreshExitIP()
+							if !refreshState() {
+								refreshExitIP()
+							}
 						}
 						mBestNode.SetTitle("⚡ Auto-Select Fastest")
+					}()
+
+				case <-mBestDownload.ClickedCh:
+					go func() {
+						mu.Lock()
+						if speedTesting {
+							mu.Unlock()
+							return
+						}
+						speedTesting = true
+						flapCount++
+						port := cfg.MixedPort
+						mu.Unlock()
+
+						stopFlap := make(chan struct{})
+						go func() {
+							t := time.NewTicker(220 * time.Millisecond)
+							defer t.Stop()
+							for {
+								select {
+								case <-stopFlap:
+									return
+								case <-t.C:
+									stepWingFlap(true)
+								}
+							}
+						}()
+						defer func() {
+							close(stopFlap)
+							mu.Lock()
+							speedTesting = false
+							flapCount--
+							stillActive := flapCount > 0
+							mu.Unlock()
+							stepWingFlap(stillActive)
+							mBestDownload.SetTitle("🚀 Fastest Download")
+						}()
+
+						mBestDownload.SetTitle("⏳ Speed Testing...")
+						proxies, err := client.GetProxies()
+						if err != nil {
+							return
+						}
+						gName, gInfo, _ := classifyGroups(proxies)
+						if gName == "" || len(gInfo.All) == 0 {
+							return
+						}
+						var candidates []string
+						for _, n := range gInfo.All {
+							if n == "DIRECT" || n == "REJECT" {
+								continue
+							}
+							if p, exists := proxies[n]; exists && (p.Type == "Selector" || p.Type == "URLTest" || p.Type == "Fallback" || p.Type == "LoadBalance") {
+								continue
+							}
+							candidates = append(candidates, n)
+						}
+						if len(candidates) == 0 {
+							return
+						}
+
+						benchCtx, benchCancel := context.WithTimeout(ctx, 60*time.Second)
+						defer benchCancel()
+						_, _ = diag.BenchmarkDownloadSpeed(benchCtx, diag.SpeedBenchmarkOptions{
+							Client:     client,
+							MixedPort:  port,
+							GroupName:  gName,
+							Candidates: candidates,
+							TopN:       diag.DefaultSpeedTopN,
+							MaxBytes:   api.DefaultDownloadTestBytes,
+							Timeout:    4 * time.Second,
+							SwitchBest: true,
+							OnProgress: func(idx, total int, _ diag.NodeSpeedResult) {
+								mBestDownload.SetTitle(fmt.Sprintf("⏳ Speed Testing (%d/%d)...", idx, total))
+							},
+						})
+
+						mu.Lock()
+						speedTesting = false
+						mu.Unlock()
+						if !refreshState() {
+							refreshExitIP()
+						}
 					}()
 
 				case <-mCopyEnv.ClickedCh:
@@ -976,7 +1094,9 @@ func Run(cfg *config.AppConfig, mgr *core.Manager, client *api.Client) error {
 								_ = client.ReloadConfig(mgr.Paths.RuntimeFile)
 							}
 						}
-						refreshState()
+						if !refreshState() {
+							go refreshExitIP()
+						}
 					}()
 
 				case <-mOpenTUI.ClickedCh:
